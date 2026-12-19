@@ -2339,12 +2339,14 @@ export function createData(config: CreateDataInput) {
           sync.invalidate(`session.permission:${sessionID}`)
         },
         async reply(input: PermissionReplyInput) {
-          await api()
+          const outcome = await api()
             .permission.reply(input)
             .catch((error: unknown) => {
               if (!isPermissionNotFoundError(error)) throw error
+              return undefined
             })
           removePermission(input.sessionID, input.requestID)
+          return outcome
         },
       },
       form: {

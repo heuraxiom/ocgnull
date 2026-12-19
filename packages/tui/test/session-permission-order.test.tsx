@@ -51,7 +51,7 @@ test("a newer root permission does not replace the shown subagent permission", a
       const reply = url.pathname.match(/^\/api\/session\/[^/]+\/permission\/([^/]+)\/reply$/)
       if (reply) {
         replies.push(reply[1]!)
-        return new Response(null, { status: 204 })
+        return json({ data: "once" })
       }
     },
   })

@@ -367,11 +367,11 @@ export type PermissionSource = { type: "tool"; messageID: string; id: string }
 
 export type PermissionSavedID = string
 
+export type PermissionReply = "once" | "always" | "reject"
+
 export type CommandInfo = { name: string; description?: string }
 
 export type RpcOutput = { output?: any }
-
-export type PermissionReply = "once" | "always" | "reject"
 
 export type PtyID = string
 
@@ -4980,7 +4980,7 @@ export type PermissionReplyInput = {
   readonly message?: string | undefined
 }
 
-export type PermissionReplyOutput = void
+export type PermissionReplyOutput = { data: PermissionReply }["data"]
 
 export type FileReadInput = {
   readonly location?: { readonly directory?: string | undefined } | undefined

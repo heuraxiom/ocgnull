@@ -1478,6 +1478,7 @@ function mockHandlers(
 
               if (index >= 0) list.splice(index, 1)
             })
+            const decision = Option.getOrUndefined(decodePermissionReply(ctx.payload))?.decision ?? "once"
             state.emit([
               {
                 id: `evt_permission_replied_${permissionID}`,
@@ -1487,11 +1488,12 @@ function mockHandlers(
                 data: {
                   sessionID,
                   requestID: permissionID,
-                  reply: Option.getOrUndefined(decodePermissionReply(ctx.payload))?.decision ?? "once",
+                  reply: decision,
                 },
               },
             ])
-          }).pipe(Effect.andThen(noContent))
+            return { data: decision }
+          })
         },
         sessionRename: (ctx) =>
           Effect.sync(() => {

@@ -2804,17 +2804,17 @@ export function make(options: ClientOptions) {
           requestOptions,
         ).then((value) => value.data),
       reply: (input: PermissionReplyInput, requestOptions?: RequestOptions) =>
-        request<PermissionReplyOutput>(
+        request<{ readonly data: PermissionReplyOutput }>(
           {
             method: "POST",
             path: `/api/session/${encodeURIComponent(input.sessionID)}/permission/${encodeURIComponent(input.requestID)}/reply`,
             body: { decision: input["decision"], message: input["message"] },
-            successStatus: 204,
+            successStatus: 200,
             declaredStatuses: [400, 401, 404],
-            empty: true,
+            empty: false,
           },
           requestOptions,
-        ),
+        ).then((value) => value.data),
     },
     file: {
       read: (input: FileReadInput, requestOptions?: RequestOptions) =>

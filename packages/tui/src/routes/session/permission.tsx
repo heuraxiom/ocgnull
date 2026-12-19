@@ -137,6 +137,15 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
   function reply(value: PermissionReply, message?: string) {
     void data.session.permission
       .reply({ sessionID: props.request.sessionID, requestID: props.request.id, decision: value, message })
+      .then((effective) => {
+        if (value === "always" && effective === "once")
+          toast.show({
+            message: "Always allow could not be saved; permission was allowed once.",
+            variant: "info",
+          })
+        else if (value !== "reject" && effective === "reject")
+          toast.show({ message: "Permission was denied because the policy changed.", variant: "info" })
+      })
       .catch((error: unknown) => toast.error(error))
   }
 

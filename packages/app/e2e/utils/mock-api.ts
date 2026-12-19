@@ -551,7 +551,7 @@ const Group = HttpApiGroup.make("mock")
     HttpApiEndpoint.post("sessionPermissionReply", "/api/session/:sessionID/permission/:permissionID/reply", {
       params: { ...SessionParams, permissionID: Schema.String },
       payload: JsonPayload,
-      success: NoContent,
+      success: Json,
       error: Unsupported,
     }),
   )

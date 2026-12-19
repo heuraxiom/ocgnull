@@ -8,6 +8,7 @@ import { App } from "@opencode/core/app"
 import { Bus } from "@opencode/core/bus"
 import { Command } from "@opencode/core/command"
 import { Config } from "@opencode/core/config"
+import { ConfigIntegration } from "@opencode/core/config/integration"
 import { ConfigMcpPlugin } from "@opencode/core/config/plugin/mcp"
 import { Credential } from "@opencode/core/credential"
 import { Database } from "@opencode/core/database/database"
@@ -161,6 +162,8 @@ export interface Configuration {
   readonly identities?: Record<string, unknown>
   /** Flags set in config, which `configure` can change, as `experimental.<key>`. */
   readonly experimental?: Record<string, boolean>
+  /** A Console integration document layered below the local document. */
+  readonly console?: Configuration
 }
 
 export interface Open extends Configuration {
@@ -224,7 +227,16 @@ const makeWorld = (options?: { readonly database?: string }) =>
             experimental: configuration.experimental && decodeExperimental(configuration.experimental),
           }),
         })
-      const config = yield* Layer.build(Config.testLayer([document(input)]))
+      const consoleDocument = (configuration: Configuration) =>
+        new ConfigIntegration.Document({
+          type: "document",
+          integrationID: Integration.ID.make("test-console"),
+          connection: { type: "env", name: "OPENCODE_API_KEY" },
+          info: new Info({
+            mcp: new ConfigMCP.Info({ servers: configuration.servers ?? {} }),
+          }),
+        })
+      const config = yield* Layer.build(Config.testLayer([...(input.console ? [consoleDocument(input.console)] : []), document(input)]))
       const context = yield* Layer.buildWithScope(
         AppNodeBuilder.build(
           LayerNode.group([

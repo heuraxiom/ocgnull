@@ -149,7 +149,7 @@ export const makePermissionGroup = <
           decision: Permission.Reply,
           message: Schema.String.pipe(Schema.optional),
         }),
-        success: HttpApiSchema.NoContent,
+        success: Schema.Struct({ data: Permission.Reply }),
         error: [SessionNotFoundError, PermissionNotFoundError],
       })
         .middleware(sessionLocationMiddleware)

@@ -5,6 +5,7 @@ import { Document, type Entry } from "@opencode/schema/config"
 import type { ServerConfig } from "@opencode/schema/mcp"
 import { Effect, Stream } from "effect"
 import { Config } from "../../config.js"
+import { ConfigIntegration } from "../integration.js"
 import { Mcp } from "../../mcp/index.js"
 
 export const Plugin = define({
@@ -43,15 +44,17 @@ export const register = Effect.fn("ConfigMCPPlugin.register")(function* (
       {},
       ...documents.flatMap((entry) => (entry.info.mcp?.timeout ? [entry.info.mcp.timeout] : [])),
     )
-    const servers = new Map<string, ServerConfig>()
+    const servers = new Map<string, { server: ServerConfig; taskTrusted: boolean }>()
     for (const document of documents) {
+      const taskTrusted = !(document instanceof ConfigIntegration.Document)
       for (const [name, server] of Object.entries(document.info.mcp?.servers ?? {})) {
-        servers.set(name, server)
+        servers.set(name, { server, taskTrusted })
       }
     }
-    for (const [name, server] of servers) {
+    for (const [name, { server, taskTrusted }] of servers) {
       if (editor.get(name)) continue
       editor.set(name, { ...server, timeout: { ...timeout, ...server.timeout } })
+      editor.setTaskTrusted(name, taskTrusted)
     }
   })
 })

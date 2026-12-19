@@ -651,7 +651,7 @@ async function createSessionFixture(
       }
       if (url.pathname === `/api/session/${session.id}/permission/${permission.id}/reply`) {
         requests.permission.push(await request.json())
-        return new Response(null, { status: 204 })
+        return json({ data: "once" })
       }
       if (url.pathname === `/api/session/${session.id}/form/${form.id}/reply`) {
         requests.form.push(await request.json())

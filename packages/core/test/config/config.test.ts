@@ -616,16 +616,17 @@ describe("Config", () => {
       let failures = 0
       let updates = 0
       const bus = Bus.Service.of({
-        publish: ((definition: { readonly type: string }, data: unknown) => {
-          if (definition.type === Event.Updated.type) {
-            if (failures > 0) {
-              failures -= 1
-              return Effect.die(new Error("simulated config.updated publication failure"))
+        publish: ((definition: { readonly type: string }, data: unknown) =>
+          Effect.suspend(() => {
+            if (definition.type === Event.Updated.type) {
+              if (failures > 0) {
+                failures -= 1
+                return Effect.die(new Error("simulated config.updated publication failure"))
+              }
+              updates += 1
             }
-            updates += 1
-          }
-          return Effect.succeed({ id: "evt_test", created: 0, type: definition.type, data })
-        }) as unknown as Bus.Interface["publish"],
+            return Effect.succeed({ id: "evt_test", created: 0, type: definition.type, data })
+          })) as unknown as Bus.Interface["publish"],
         publishAll: (() => Effect.die("unused")) as Bus.Interface["publishAll"],
         subscribe: (() => Stream.empty) as Bus.Interface["subscribe"],
         log: (() => Stream.empty) as Bus.Interface["log"],

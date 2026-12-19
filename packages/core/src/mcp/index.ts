@@ -113,6 +113,8 @@ type ServerEntry = {
   // Only task-owned connections close at the end of the last concurrent task.
   taskUsers?: number
   manual?: boolean
+  // Whether an operator's task-server selection may activate this definition without a manual connection.
+  taskTrusted: boolean
   readonly config: Mcp.ServerConfig
   readonly target: Result.Result<McpTarget.Target, McpError.InvalidConfigError>
   phase: McpLifecycle.Phase
@@ -195,7 +197,11 @@ const isEnded = (error: Error) =>
   error instanceof EventStreamTerminatedError ||
   error instanceof EventsUnavailableError
 
-type Data = Map<ServerName, Types.DeepMutable<Mcp.ServerConfig>>
+type ServerState = {
+  readonly config: Types.DeepMutable<Mcp.ServerConfig>
+  taskTrusted: boolean
+}
+type Data = Map<ServerName, ServerState>
 
 export type Editor = {
   list: () => readonly [ServerName, Types.DeepMutable<Mcp.ServerConfig>][]
@@ -203,6 +209,7 @@ export type Editor = {
   set: (server: ServerName | string, config: Mcp.ServerConfig) => void
   update: (server: ServerName | string, update: (config: Types.DeepMutable<Mcp.ServerConfig>) => void) => void
   remove: (server: ServerName | string) => void
+  setTaskTrusted: (server: ServerName | string, trusted: boolean) => void
 }
 
 const cloneConfig = (config: Mcp.ServerConfig) => structuredClone(config) as Types.DeepMutable<Mcp.ServerConfig>
@@ -817,7 +824,7 @@ export const layer = (options?: Options) =>
           Effect.acquireRelease(
             Effect.gen(function* () {
               const entry = entries.get(name)
-              if (!entry || entry.config.disabled || entry.manual) return
+              if (!entry || entry.config.disabled || entry.manual || !entry.taskTrusted) return
               if (entry.taskUsers) {
                 entry.taskUsers++
                 return entry
@@ -942,7 +949,12 @@ export const layer = (options?: Options) =>
       const identityOf = (config: Mcp.ServerConfig | undefined) =>
         config?.type === "remote" && config.identity && flags.current().identities.enabled ? config.identity : undefined
 
-      const makeEntry = (name: ServerName, config: Mcp.ServerConfig, started: number): ServerEntry => {
+      const makeEntry = (
+        name: ServerName,
+        config: Mcp.ServerConfig,
+        started: number,
+        taskTrusted = true,
+      ): ServerEntry => {
         const identity = identityOf(config)
         // Remote servers share unless they opt out. Local servers run on this Location's execution plane, so
         // only Locations on the host share them, and only when they opt in. A server that uses an identity is never
@@ -1077,6 +1089,7 @@ export const layer = (options?: Options) =>
           config,
           target,
           identity,
+          taskTrusted,
           phase: { _tag: "Starting", started, settled: Latch.makeUnsafe() },
           startup: Latch.makeUnsafe(),
           connection: Result.isFailure(target)
@@ -1141,10 +1154,14 @@ export const layer = (options?: Options) =>
         if (entry.registration) yield* entry.registration.dispose
       })
 
-      const replaceServer = Effect.fnUntraced(function* (name: ServerName, serverConfig: Mcp.ServerConfig) {
+      const replaceServer = Effect.fnUntraced(function* (
+        name: ServerName,
+        serverConfig: Mcp.ServerConfig,
+        taskTrusted: boolean,
+      ) {
         const previous = entries.get(name)
         if (previous) yield* disposeServer(name, previous)
-        const entry = makeEntry(name, serverConfig, yield* Clock.currentTimeMillis)
+        const entry = makeEntry(name, serverConfig, yield* Clock.currentTimeMillis, taskTrusted)
         entries.set(name, entry)
         yield* Effect.gen(function* () {
           yield* register(name, entry)
@@ -1278,7 +1295,7 @@ export const layer = (options?: Options) =>
           booted = true
           const started = yield* Clock.currentTimeMillis
           for (const [name, server] of servers) {
-            entries.set(name, makeEntry(name, server, started))
+            entries.set(name, makeEntry(name, server.config, started, server.taskTrusted))
           }
           yield* Effect.forEach(entries, ([name, entry]) => register(name, entry), { discard: true })
           // Saved tools are available before any connection starts, so the first step need not wait for them.
@@ -1309,11 +1326,22 @@ export const layer = (options?: Options) =>
         for (const [name, entry] of entries) {
           const updated = servers.get(name)
           // Turning the identities flag on or off changes how a server signs in without changing its config.
-          if (isDeepStrictEqual(entry.config, updated) && entry.identity === identityOf(updated)) continue
-          yield* (updated ? replaceServer(name, updated) : removeServer(name, entry)).pipe(locks.withLock(name))
+          if (
+            updated &&
+            isDeepStrictEqual(entry.config, updated.config) &&
+            entry.identity === identityOf(updated.config)
+          ) {
+            entry.taskTrusted = updated.taskTrusted
+            continue
+          }
+          yield* (updated ? replaceServer(name, updated.config, updated.taskTrusted) : removeServer(name, entry)).pipe(
+            locks.withLock(name),
+          )
         }
         for (const [name, updated] of servers) {
-          if (!entries.has(name)) yield* replaceServer(name, updated).pipe(locks.withLock(name))
+          if (!entries.has(name)) {
+            yield* replaceServer(name, updated.config, updated.taskTrusted).pipe(locks.withLock(name))
+          }
         }
       })
 
@@ -1354,23 +1382,27 @@ export const layer = (options?: Options) =>
         initial: () =>
           new Map(
             Array.from(overrides).flatMap(([name, config]) =>
-              config === false ? [] : [[name, cloneConfig(config)] as const],
+              config === false ? [] : [[name, { config: cloneConfig(config), taskTrusted: true }] as const],
             ),
           ),
         editor: (servers) => ({
-          list: () => Array.from(servers),
-          get: (server) => servers.get(ServerName.make(server)),
+          list: () => Array.from(servers, ([name, entry]) => [name, entry.config] as const),
+          get: (server) => servers.get(ServerName.make(server))?.config,
           set: (server, serverConfig) => {
             const name = ServerName.make(server)
             if (overrides.get(name) === false) return
-            servers.set(name, cloneConfig(serverConfig))
+            servers.set(name, { config: cloneConfig(serverConfig), taskTrusted: true })
           },
           update: (server, update) => {
             const current = servers.get(ServerName.make(server))
             if (!current) return
-            update(current)
+            update(current.config)
           },
           remove: (server) => servers.delete(ServerName.make(server)),
+          setTaskTrusted: (server, trusted) => {
+            const current = servers.get(ServerName.make(server))
+            if (current) current.taskTrusted = trusted
+          },
         }),
         notify: () => State.reconcile(root, fork, () => reconcileLock.withPermit(reconcile())),
       })

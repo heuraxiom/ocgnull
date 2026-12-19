@@ -1,7 +1,7 @@
 import fs from "node:fs"
 import path from "node:path"
 import { describe, expect, test } from "bun:test"
-import { Effect, Fiber, Layer } from "effect"
+import { Deferred, Effect, Fiber, Layer } from "effect"
 import { TestClock } from "effect/testing"
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
 import { Bus } from "@opencode/core/bus"
@@ -1450,6 +1450,78 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
           expect(candidateVerified).toBe(true)
           expect(yield* visible(candidateID)).toBe(true)
           expect(yield* visible(initialID)).toBe(false)
+        }),
+      )
+    }),
+  )
+
+  it.effect("retries dependent adoption after interruption following snapshot assignment", () =>
+    Effect.gen(function* () {
+      const fetchConfig = () =>
+        Response.json({
+          providers: {
+            "opencode-go": {
+              name: "OpenCode Go",
+              package: "@opencode/ai/providers/openai-compatible",
+              settings: { baseURL: "https://opencode.ai/inference/go/openai/v1" },
+              models: { "adoption-pending-model": { name: "Adoption Pending Model" } },
+            },
+          },
+        })
+      const handler = (req: Request) =>
+        new URL(req.url).pathname === "/api/v2/config" ? fetchConfig() : new Response(null, { status: 404 })
+      const provider = yield* Provider.Service
+      const interrupted = yield* Deferred.make<void>()
+      let reloads = 0
+      const controlled = Provider.Service.of({
+        ...provider,
+        reload: () =>
+          Effect.suspend(() => {
+            reloads += 1
+            if (reloads === 2) {
+              return Deferred.succeed(interrupted, undefined).pipe(Effect.andThen(Effect.interrupt))
+            }
+            return provider.reload()
+          }),
+      })
+      yield* withEnv({ OCGNULL_ALLOW_BACKGROUND_PROVIDER_REFRESH: "1" }, () =>
+        Effect.gen(function* () {
+          const credentials = yield* Credential.Service
+          const created = yield* credentials.create({
+            integrationID: Integration.ID.make("opencode"),
+            value: Credential.Key.make({
+              type: "key",
+              key: "sk_adoption_pending",
+              metadata: { server: "http://127.0.0.1:19990", orgID: "wrk_adoption", orgName: "Adoption" },
+            }),
+          })
+          yield* addPlugin().pipe(inProcess(handler), Effect.provideService(Provider.Service, controlled))
+          yield* drain
+          expect(reloads).toBe(0)
+          const bus = yield* Bus.Service
+          // The initial startup installs its transforms directly; a switch runs the first apply.
+          yield* bus.publish(
+            Credential.Event.Switched,
+            { credentialID: created.id, integrationID: Integration.ID.make("opencode") },
+            { global: true },
+          )
+          yield* drain
+          expect(reloads).toBe(1)
+          yield* bus.publish(
+            Credential.Event.Switched,
+            { credentialID: created.id, integrationID: Integration.ID.make("opencode") },
+            { global: true },
+          )
+          yield* Deferred.await(interrupted)
+          yield* drain
+          expect(reloads).toBe(2)
+          // The interrupted refresh already assigned the same snapshot. A later polled check with that equal
+          // snapshot must still retry adoption of the dependent catalogs.
+          yield* TestClock.adjust("7 minutes")
+          yield* drain
+          expect(reloads).toBeGreaterThanOrEqual(3)
+          const models = yield* Model.Service
+          expect((yield* models.available()).some((model) => model.id === "adoption-pending-model")).toBe(true)
         }),
       )
     }),

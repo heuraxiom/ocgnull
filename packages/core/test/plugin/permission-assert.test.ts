@@ -28,7 +28,7 @@ const permission = Layer.succeed(
     },
     assertNotDenied: () => Effect.void,
     allows: () => Effect.succeed(false),
-    reply: () => Effect.void,
+    reply: () => Effect.succeed("once" as const),
     rejectSession: () => Effect.void,
     get: () => Effect.succeed(undefined),
     forSession: () => Effect.succeed([]),

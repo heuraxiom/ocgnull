@@ -459,6 +459,9 @@ export const OpencodePlugin = define<
     // Tagged with the account and workspace they were downloaded for, so a switch hides them right away.
     let consoleSkills: { owner: string; items: ConsoleSkill[] } = { owner: "", items: [] }
     let skillRetry: { readonly owner: string; readonly slugs: ReadonlySet<string> } | undefined
+    // Set between publishing a snapshot and finishing every dependent reload. A fiber interrupted after snapshot
+    // assignment leaves this set so the next equal refresh retries adoption instead of skipping it.
+    let adoptionPending = false
     let directGoInspected = false
     let directGoConnectionInspected: ActiveConnection = undefined
     const owner = (from: typeof snapshot) => from.workspace ?? ""
@@ -1168,6 +1171,7 @@ export const OpencodePlugin = define<
         yield* scheduleIntegrationRetry()
         return outcome
       }
+      adoptionPending = true
       snapshot = next
       yield* guard(next)
       yield* Effect.all(
@@ -1179,6 +1183,7 @@ export const OpencodePlugin = define<
       if (!(yield* matchesActive(next))) {
         yield* scheduleWorkspaceRefresh()
       }
+      adoptionPending = false
       return outcome
     })
     const refresh = (force = false) =>
@@ -1187,12 +1192,14 @@ export const OpencodePlugin = define<
       skillRetry !== undefined &&
       skillRetry.owner === owner(next) &&
       (next.remote?.skills ?? []).some((item) => skillRetry!.slugs.has(item.slug))
+    const needsApply = (next: typeof snapshot) =>
+      adoptionPending || snapshot.auth !== next.auth || !Equal.equals(snapshot, next) || needsSkillRetry(next)
     // Annotated: `apply` re-registers the hooks that call `check`, which would otherwise make inference circular.
     const check = (maxAge?: Duration.Input): Effect.Effect<void> =>
       loading.withPermit(
         Effect.gen(function* () {
           const next = yield* load(maxAge)
-          if (snapshot.auth !== next.auth || !Equal.equals(snapshot, next) || needsSkillRetry(next)) yield* apply(next)
+          if (needsApply(next)) yield* apply(next)
         }),
       )
     // Annotated for the same reason `check` is: `apply` re-registers the hooks that call this.
@@ -1200,7 +1207,7 @@ export const OpencodePlugin = define<
       loading.withPermit(
         Effect.gen(function* () {
           const next = yield* load(Duration.seconds(30), true).pipe(Effect.timeout(Duration.seconds(8)))
-          if (snapshot.auth !== next.auth || !Equal.equals(snapshot, next) || needsSkillRetry(next)) yield* apply(next)
+          if (needsApply(next)) yield* apply(next)
         }),
       )
     scheduleIntegrationRetry = () =>
@@ -1215,7 +1222,7 @@ export const OpencodePlugin = define<
             const done = yield* loading.withPermit(
               Effect.gen(function* () {
                 const next = yield* load()
-                if (snapshot.auth === next.auth && Equal.equals(snapshot, next)) return true
+                if (!adoptionPending && snapshot.auth === next.auth && Equal.equals(snapshot, next)) return true
                 return (yield* apply(next)) !== "retry"
               }),
             )

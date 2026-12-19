@@ -45,11 +45,11 @@ it.live("edits saved permissions through PATCH", () =>
         })).body,
       )
       expect(asked.data.effect).toBe("ask")
-      expect(
-        (yield* request(`/api/session/${session.data.id}/permission/${asked.data.id}/reply`, "POST", {
-          decision: "always",
-        })).status,
-      ).toBe(204)
+      const replied = yield* request(`/api/session/${session.data.id}/permission/${asked.data.id}/reply`, "POST", {
+        decision: "always",
+      })
+      expect(replied.status).toBe(200)
+      expect(replied.body).toEqual({ data: "always" })
     }
     const saved = Schema.decodeUnknownSync(SavedList)((yield* request("/api/permission/saved", "GET")).body)
     const src = saved.data.find((item) => item.resource === "src/*")!

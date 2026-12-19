@@ -65,6 +65,29 @@ describe("MCP config", () => {
     }),
   )
 
+  it.live("does not auto-open a task server defined only by a Console integration document", () =>
+    Effect.gen(function* () {
+      const selected = yield* serve({ era: "modern" })
+      const place = yield* (yield* world).open({
+        console: { servers: { selected: remote(selected.url) } },
+        taskServers: ["selected"],
+      })
+      const enter = place.mcp.openForTask!
+      const status = () => place.status("selected").pipe(Effect.map((value) => value?.status))
+      expect(yield* status()).toBe("disabled")
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* enter
+          expect(yield* status()).toBe("disabled")
+        }),
+      )
+      expect(selected.seen.lists).toBe(0)
+      // Normal manual connection controls still apply to remotely supplied definitions.
+      yield* place.mcp.connect("selected")
+      expect(yield* status()).toBe("connected")
+    }),
+  )
+
   it.live("reconnects only servers whose config changed, and keeps runtime adds and removes across reloads", () =>
     Effect.gen(function* () {
       const server = yield* serve({ era: "modern" })

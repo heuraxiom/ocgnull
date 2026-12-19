@@ -1363,18 +1363,24 @@ describe("Permission", () => {
       const saved = yield* PermissionSaved.Service
       const bus = yield* Bus.Service
       const asked = yield* Deferred.make<Permission.Request>()
-      const unsubscribe = yield* bus.listen((event) =>
-        event.type === Permission.Event.Asked.type
-          ? Deferred.succeed(asked, event.data as Permission.Request).pipe(Effect.asVoid)
-          : Effect.void,
-      )
+      const replied: Array<{ requestID: string; reply: string }> = []
+      const unsubscribe = yield* bus.listen((event) => {
+        if (event.type === Permission.Event.Asked.type)
+          return Deferred.succeed(asked, event.data as Permission.Request).pipe(Effect.asVoid)
+        if (event.type === Permission.Event.Replied.type) {
+          const data = event.data as { requestID: string; reply: string }
+          replied.push({ requestID: data.requestID, reply: data.reply })
+        }
+        return Effect.void
+      })
       yield* Effect.addFinalizer(() => unsubscribe)
       const fiber = yield* service.assert(assertion({ save: ["src/*"] })).pipe(Effect.forkScoped)
       const request = yield* Deferred.await(asked)
       yield* setPolicies({ action: "experimental.permission.save", resource: "read:*", effect: "deny" })
-      yield* service.reply({ requestID: request.id, reply: "always" })
+      expect(yield* service.reply({ requestID: request.id, reply: "always" })).toBe("once")
       yield* Fiber.join(fiber)
       expect(yield* saved.list()).toEqual([])
+      expect(replied).toContainEqual({ requestID: request.id, reply: "once" })
     }),
   )
 

@@ -469,7 +469,8 @@ test("shows a pending permission dock", async ({ page }) => {
   const response = await reply
   expect(new URL(response.url()).pathname).toBe(`/api/session/${sessionID}/permission/permission-request/reply`)
   expect(response.request().postDataJSON()).toEqual({ decision: "once" })
-  expect(response.status()).toBe(204)
+  expect(response.status()).toBe(200)
+  expect(await response.json()).toEqual({ data: "once" })
   expect(replies).toEqual([{ sessionID, permissionID: "permission-request", body: { decision: "once" } }])
   await expect(permission).toHaveCount(0)
   await expect(page.locator('[data-component="composer"]')).toBeVisible()
@@ -523,7 +524,7 @@ test("sends one permission reply and closes the dock when it lands, before permi
     if (route.request().method() !== "POST") return route.fallback()
     replies.push(route.request().postDataJSON())
     await released.promise
-    await route.fulfill({ status: 204 })
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ data: "once" }) })
   })
 
   await page.goto(sessionHref(sessionID))
@@ -853,7 +854,7 @@ test("recovers a running child session's permission on load and across reconnect
   )
 
   await permission.getByRole("button", { name: "Allow once" }).click()
-  expect((await reply).status()).toBe(204)
+  expect((await reply).status()).toBe(200)
   expect(replies).toEqual([{ sessionID: childID, permissionID: "perm_child_reconnect", body: { decision: "once" } }])
   await expect(permission).toHaveCount(0)
   await expect(composer).toBeVisible()

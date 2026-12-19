@@ -165,7 +165,8 @@ export interface Interface {
   readonly assertNotDenied: (input: AssertInput) => Effect.Effect<void, BlockedError | SessionErrors.NotFoundError>
   /** True only when the rules already allow the request; never asks the user. */
   readonly allows: (input: AssertInput) => Effect.Effect<boolean, SessionErrors.NotFoundError>
-  readonly reply: (input: ReplyInput) => Effect.Effect<void, NotFoundError>
+  /** Reports the effective decision: an Always approval that cannot be saved still approves once. */
+  readonly reply: (input: ReplyInput) => Effect.Effect<Reply, NotFoundError>
   readonly rejectSession: (sessionID: SessionSchema.ID) => Effect.Effect<void>
   readonly get: (id: ID) => Effect.Effect<Request | undefined>
   readonly forSession: (sessionID: SessionSchema.ID) => Effect.Effect<ReadonlyArray<Request>>
@@ -532,7 +533,7 @@ const layer = Layer.effect(
                 yield* rejectItem(item, input.message)
               }
             }
-            return
+            return "reject" as const
           }
 
           // Policy can change while a prompt is pending (for example, a Console deny rule arrives).
@@ -543,12 +544,14 @@ const layer = Layer.effect(
           )
           const claim = yield* claimPending(existing)
           if (claim === undefined) return yield* new NotFoundError({ requestID: input.requestID })
+          let outcome: Reply = input.reply
           yield* Effect.gen(function* () {
             const latest = yield* policySnapshot({ ...existing.request, agent: existing.agent }).pipe(
               Effect.catchTag("Session.NotFoundError", () => Effect.succeed({ denied: true, saveDenied: true, asked: false })),
               Effect.catchCause(() => Effect.succeed({ denied: true, saveDenied: true, asked: false })),
             )
             if (!current || current.effect === "deny" || latest.denied) {
+              outcome = "reject"
               yield* rejectItem(existing, undefined, true)
               return
             }
@@ -560,6 +563,7 @@ const layer = Layer.effect(
               !latest.saveDenied
                 ? existing.request.save
                 : undefined
+            outcome = input.reply === "always" && !savedResources?.length ? "once" : input.reply
             if (savedResources?.length) {
               yield* saved.add({
                 projectID: location.project.id,
@@ -590,7 +594,7 @@ const layer = Layer.effect(
               yield* bus.publish(Permission.Event.Replied, {
                 sessionID: existing.request.sessionID,
                 requestID: existing.request.id,
-                reply: input.reply,
+                reply: outcome,
               })
             }
             if (!savedResources?.length) return
@@ -614,6 +618,7 @@ const layer = Layer.effect(
               })
             }
           }).pipe(Effect.ensuring(releaseClaim(existing)))
+          return outcome
         }),
       ),
     )

@@ -1491,7 +1491,10 @@ const EndpointPermissionReply = (raw: RawClient["server.permission"]) => (input:
     raw["session.permission.reply"]({
       params: { sessionID: input["sessionID"], requestID: input["requestID"] },
       payload: { decision: input["decision"], message: input["message"] },
-    }).pipe(Effect.mapError(mapClientError)),
+    }).pipe(
+      Effect.mapError(mapClientError),
+      Effect.map((value) => value.data),
+    ),
   )
 
 const adaptGroupPermission = (raw: RawClient["server.permission"]) => ({

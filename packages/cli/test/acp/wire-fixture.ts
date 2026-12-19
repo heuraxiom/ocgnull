@@ -884,7 +884,7 @@ function startServer(options: WireOptions, changed: () => void) {
             requestID: req.params.requestID,
             decision: input.decision,
           })
-          return noContent()
+          return Response.json({ data: input.decision })
         }),
       },
       "/api/session/:sessionID/form/:formID": {

@@ -2072,7 +2072,7 @@ export type PermissionReplyInput = {
   readonly decision: Permission.Reply
   readonly message?: string | undefined
 }
-export type PermissionReplyOutput = void
+export type PermissionReplyOutput = Permission.Reply
 export type PermissionReplyOperation<E = never> = (
   input: PermissionReplyInput,
 ) => Effect.Effect<PermissionReplyOutput, E>
