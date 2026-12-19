@@ -5,6 +5,7 @@ import { useTerminalDimensions } from "../util/terminal-dimensions"
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
 import {
   createFormBodyState,
+  formActiveFields,
   formAcknowledge,
   formCommitInput,
   formConfirm,
@@ -60,6 +61,7 @@ export function RunFormBody(props: {
     props.onState?.(value)
   }
   const unsupported = createMemo(() => formUnsupported(props.request))
+  const fields = createMemo(() => formActiveFields(props.request, state().answers))
   const current = createMemo(() => formCurrent(props.request, state()))
   const answerField = createMemo(() => {
     const field = current()
@@ -104,7 +106,7 @@ export function RunFormBody(props: {
     if (textual() || state().editing) return "save"
     const field = externalField()
     if (!field) return "choose"
-    if (state().answers[field.key] === true) return formSingle(props.request) ? "submit" : "next"
+    if (state().answers[field.key] === true) return formSingle(props.request, state()) ? "submit" : "next"
     return state().externalReady[field.key] ? (size().width < 24 ? "done" : "acknowledge") : "open URL"
   })
 
@@ -170,7 +172,7 @@ export function RunFormBody(props: {
     const next = formCommitInput(state(), props.request, area?.plainText ?? formInput(state(), current()))
     setState(next)
     if (next.error) return
-    if (formSingle(props.request)) {
+    if (formSingle(props.request, next)) {
       submit(next)
       return
     }
@@ -188,11 +190,12 @@ export function RunFormBody(props: {
     const next = formPick(base, props.request)
     setState(next)
     if (next.editing || multiple()) return
-    if (formSingle(props.request)) submit(next)
+    if (formSingle(props.request, next)) submit(next)
   }
 
   const moveField = (direction: -1 | 1) => {
-    const next = (state().field + direction + props.request.fields.length + 1) % (props.request.fields.length + 1)
+    const total = fields().length
+    const next = (state().field + direction + total + 1) % (total + 1)
     if (direction < 0 || confirm()) {
       setState((previous) => formSetField(previous, props.request, next))
       return
@@ -217,14 +220,14 @@ export function RunFormBody(props: {
     const field = current()
     if (field?.type !== "external") return
     if (state().answers[field.key] === true) {
-      if (formSingle(props.request)) submit()
+      if (formSingle(props.request, state())) submit()
       else moveField(1)
       return
     }
     if (state().externalReady[field.key]) {
       const next = formAcknowledge(state(), props.request)
       setState(next)
-      if (formSingle(props.request)) submit(next)
+      if (formSingle(props.request, next)) submit(next)
       return
     }
     try {
@@ -324,11 +327,11 @@ export function RunFormBody(props: {
         <text fg={props.theme.text} wrapMode="none" truncate minWidth={0}>
           {props.request.title}
         </text>
-        <Show when={!unsupported() && !formSingle(props.request)}>
+        <Show when={!unsupported() && !formSingle(props.request, state())}>
           <text fg={props.theme.muted} wrapMode="none" flexShrink={0}>
             {confirm()
               ? "Review"
-              : `${Math.min(state().field + 1, props.request.fields.length)}/${props.request.fields.length}`}
+              : `${Math.min(state().field + 1, fields().length)}/${fields().length}`}
           </text>
         </Show>
       </box>
@@ -527,7 +530,7 @@ export function RunFormBody(props: {
           </Show>
           <Show when={!unsupported() && confirm()}>
             <box width="100%" flexDirection="column" flexShrink={0}>
-              <For each={props.request.fields}>
+              <For each={fields()}>
                 {(field) => (
                   <text width="100%" fg={props.theme.muted} wrapMode="word" flexShrink={0}>
                     {formLabel(field)}:{" "}

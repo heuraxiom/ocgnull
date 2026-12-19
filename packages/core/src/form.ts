@@ -247,7 +247,7 @@ export function validateAnswer(form: ReadonlyArray<Form.Field>, answer: Answer) 
     if (!fields.has(key)) return `Unknown form field: ${key}`
   }
   for (const field of form) {
-    const value = answer[field.key]
+    const value = Object.hasOwn(answer, field.key) ? answer[field.key] : undefined
     if (field.type === "external") {
       if (value !== true) return `External form field must be acknowledged: ${field.key}`
       continue
@@ -267,7 +267,7 @@ type InputField = Exclude<Form.Field, Form.ExternalField>
 
 function isActive(field: InputField, answer: Answer) {
   if (!field.when) return true
-  return field.when.every((when) => matches(when, answer[when.key]))
+  return field.when.every((when) => matches(when, Object.hasOwn(answer, when.key) ? answer[when.key] : undefined))
 }
 
 // An unanswered referenced field makes the condition false for both ops. Combined with inactive

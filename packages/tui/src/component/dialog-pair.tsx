@@ -3,10 +3,70 @@ import { useTerminalDimensions } from "../util/terminal-dimensions"
 import { createMemo, createResource, createSignal, For, Show } from "solid-js"
 import { renderUnicodeCompact } from "@opencode/util/qr"
 import { useClient } from "../context/client"
+import { useTuiTerminalEnvironment } from "../context/runtime"
 import { useTheme } from "../context/theme"
 import { DialogHeader, DialogLayout, useDialog } from "../ui/dialog"
 import { Link } from "../ui/link"
 import { errorMessage } from "../util/error"
+import { useClipboard } from "../context/clipboard"
+import { useToast } from "../ui/toast"
+import { Keymap } from "../context/keymap"
+import { openUrl } from "@opencode/util/open"
+
+export function pairingInfo(
+  server: { urls: readonly string[] },
+  pairing: { code: string; expires_in: number },
+  locality?: boolean | { local?: boolean; localServer?: boolean },
+) {
+  const link = (url: string) => new URL(`/auth/connect/${pairing.code}`, url).href
+  const isLoopback = (url: URL) => ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
+  const local =
+    typeof locality === "boolean"
+      ? locality
+      : (locality?.local ?? locality?.localServer ?? true)
+  const parsed = server.urls.map((url) => new URL(url))
+  const loopback = parsed.find(isLoopback)
+  const localLoopback = local && loopback ? new URL(loopback.href) : undefined
+  if (localLoopback) localLoopback.hostname = "localhost"
+  const remote = parsed.find((url) => !isLoopback(url))
+  const localhost = localLoopback ? link(localLoopback.href) : undefined
+  return {
+    links: parsed.map((url) => link(url.href)),
+    localhost,
+    primary: localhost ?? (remote ? link(remote.href) : undefined),
+    minutes: Math.round(pairing.expires_in / 60),
+    loopback: parsed.some(isLoopback),
+  }
+}
+
+export function primaryPairingLink(info: ReturnType<typeof pairingInfo> | undefined) {
+  return info?.primary ?? info?.localhost ?? info?.links[0]
+}
+
+export async function copyPairingLink(
+  url: string,
+  clipboard: { write(value: string): Promise<void> },
+  notify: (message: string, variant: "success" | "error") => void,
+) {
+  try {
+    await clipboard.write(url)
+    notify("Pairing link copied", "success")
+  } catch (error) {
+    notify(errorMessage(error), "error")
+  }
+}
+
+export async function openPairingLink(
+  url: string,
+  open: (url: string) => Promise<unknown>,
+  notify: (message: string, variant: "success" | "error") => void,
+) {
+  try {
+    await open(url)
+  } catch (error) {
+    notify(errorMessage(error), "error")
+  }
+}
 
 export function DialogPair() {
   const client = useClient()
@@ -14,28 +74,44 @@ export function DialogPair() {
   const dimensions = useTerminalDimensions()
   const theme = useTheme().surface("dialog")
   const [loadError, setLoadError] = createSignal<unknown>()
+  const clipboard = useClipboard()
+  const toast = useToast()
+  const environment = useTuiTerminalEnvironment()
 
   dialog.setSize("large")
   dialog.setCentered(true)
 
-  const [info] = createResource(() =>
+  const [info, { refetch }] = createResource(() =>
     Promise.all([client.api.server.info(), client.api.server.pair()])
       .then(([server, pairing]) => {
-        const link = (url: string) => new URL(`/auth/connect/${pairing.code}`, url).href
-        const local = server.urls[0] ? new URL(server.urls[0]) : undefined
-        if (local) local.hostname = "localhost"
-        return {
-          links: server.urls.map(link),
-          localhost: local ? link(local.href) : undefined,
-          minutes: Math.round(pairing.expires_in / 60),
-          loopback: server.urls.some((url) => ["localhost", "127.0.0.1", "[::1]"].includes(new URL(url).hostname)),
-        }
+        setLoadError(undefined)
+        return pairingInfo(server, pairing, { local: environment.localServer !== false })
       })
       .catch((error) => {
         setLoadError(error)
         return undefined
       }),
   )
+  const primaryLink = () => primaryPairingLink(info())
+  const copy = () => {
+    const url = primaryLink()
+    if (!url) return
+    void copyPairingLink(url, clipboard, (message, variant) => toast.show({ message, variant }))
+  }
+  const open = () => {
+    const url = primaryLink()
+    if (!url) return
+    void openPairingLink(url, openUrl, (message, variant) => toast.show({ message, variant }))
+  }
+  Keymap.createLayer(() => ({
+    mode: "modal",
+    priority: 2,
+    commands: [
+      { bind: "c", title: "Copy pairing link", group: "Pair", run: copy },
+      { bind: "o", title: "Open pairing link", group: "Pair", run: open },
+      { bind: "r", title: "Reload pairing link", group: "Pair", run: () => void refetch() },
+    ],
+  }))
   const horizontal = createMemo(() => dimensions().width >= 96)
   const content = () => {
     const value = info()
@@ -87,7 +163,11 @@ export function DialogPair() {
   }
 
   return (
-    <DialogLayout header={<DialogHeader title="Pair" />}>
+    <DialogLayout
+      header={<DialogHeader title="Pair" />}
+      footer={{ children: <text fg={theme.text.muted}>o open · c copy · r reload · esc close</text> }}
+      legacyFooter={<text fg={theme.text.muted}>o open · c copy · r reload · esc close</text>}
+    >
       <Show
         when={loadError()}
         fallback={

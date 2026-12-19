@@ -582,6 +582,32 @@ test("updates a config draft while preserving JSONC comments", async () => {
   expect(await Bun.file(path.join(directory.path, "cli.json")).text()).toContain("// Keep this comment")
 })
 
+test("rejects a malformed cli.json and surfaces the error from Config.get", async () => {
+  await using directory = await tmpdir()
+  const file = path.join(directory.path, "cli.json")
+  await Bun.write(file, "{ not valid json")
+
+  const result = await run(
+    directory.path,
+    Effect.gen(function* () {
+      const service = yield* Config.Service
+      return yield* Effect.flip(service.get())
+    }),
+  )
+  expect(result).toBeInstanceOf(Error)
+  expect((result as Error).message).toBe(`Invalid CLI config: ${file}`)
+
+  await expect(
+    run(
+      directory.path,
+      Effect.gen(function* () {
+        const service = yield* Config.Service
+        return yield* service.get()
+      }),
+    ),
+  ).rejects.toThrow(`Invalid CLI config: ${file}`)
+})
+
 async function waitForFile(file: string, exited: Promise<number>, stderr: Promise<string>, timeoutMs = 20_000) {
   const state = { done: false }
   const outcome = await Promise.race([

@@ -18,6 +18,7 @@ export type FooterStatuslineGroup = {
     | "model"
     | "context"
     | "cost"
+    | "tps"
     | "provider"
     | "menu"
   parts: Array<{ text: string; tone: "text" | "muted" | "agent" | "status" }>
@@ -33,6 +34,7 @@ export function footerStatuslinePolicy(input: {
   agent?: string
   context?: { compact: string; full: string }
   cost?: string
+  tps?: string
   provider?: string
   menu?: FooterAction
   spinner?: string
@@ -73,6 +75,7 @@ export function footerStatuslinePolicy(input: {
       "context",
       "provider",
       "cost",
+      "tps",
       "menu",
     ]
     const groups = order.flatMap((id) => selected.get(id) ?? [])
@@ -103,6 +106,7 @@ export function footerStatuslinePolicy(input: {
     ...(input.context ? [group("context", input.context.full)] : []),
     ...(input.cost ? [group("cost", input.cost)] : []),
     ...(input.provider ? [group("provider", input.provider)] : []),
+    ...(input.tps ? [group("tps", input.tps)] : []),
     ...(input.menu ? [action("menu", input.menu)] : []),
     ...(input.model ? [identity(Infinity)] : []),
     ...input.work.filter((item) => item.expanded).map((item) => action(item.id, item, true)),

@@ -217,7 +217,16 @@ export type TuiInput = {
 export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
   const log = input.log ?? (() => {})
   const global = yield* Global.Service
-  const config = Config.resolve(yield* Effect.tryPromise(() => input.config.get()), {
+  const initialConfig = yield* Effect.tryPromise(() => input.config.get()).pipe(
+    Effect.catch((error) =>
+      Effect.sync(() => {
+        const message = error instanceof Error ? error.message : String(error)
+        process.stderr.write("Warning: could not read CLI configuration: " + message + "\n")
+        return {}
+      }),
+    ),
+  )
+  const config = Config.resolve(initialConfig, {
     terminalSuspend: process.platform !== "win32",
   })
   const headers = Service.headers(input.server.endpoint)
@@ -695,7 +704,8 @@ function App(props: { onEpilogueMode(mode: ThemeMode | undefined): void }) {
     }
 
     const directory = session?.location?.directory ?? location.ref?.directory ?? data.location.default().directory
-    setTerminalTitle(renderer, path.win32.basename(directory) || "Session")
+    const basename = process.platform === "win32" ? path.win32.basename : path.posix.basename
+    setTerminalTitle(renderer, basename(directory) || "Session")
   })
 
   const args = useArgs()
@@ -706,13 +716,15 @@ function App(props: { onEpilogueMode(mode: ThemeMode | undefined): void }) {
       if (args.agent) local.agent.set(args.agent)
       if (args.model) {
         const { providerID, modelID } = Model.parse(args.model)
-        if (!providerID || !modelID)
-          return toast.show({
+        if (!providerID || !modelID) {
+          toast.show({
             variant: "warning",
             message: `Invalid model format: ${args.model}`,
             duration: 3000,
           })
-        local.model.set({ providerID, modelID }, { recent: true })
+        } else {
+          local.model.set({ providerID, modelID }, { recent: true })
+        }
       }
       if (args.sessionID && !args.fork) {
         route.navigate({
@@ -722,6 +734,20 @@ function App(props: { onEpilogueMode(mode: ThemeMode | undefined): void }) {
         })
       }
     })
+  })
+
+  let startupVariantApplied = false
+  createEffect(() => {
+    if (startupVariantApplied || !args.model) return
+    const { providerID, modelID, variant } = Model.parse(args.model)
+    if (!providerID || !modelID || variant === undefined) {
+      startupVariantApplied = true
+      return
+    }
+    const selection = local.model.selection()
+    if (!selection || selection.providerID !== providerID || selection.modelID !== modelID) return
+    startupVariantApplied = true
+    local.model.variant.set(variant)
   })
 
   let continued = false

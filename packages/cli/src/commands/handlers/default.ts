@@ -15,6 +15,18 @@ import { Service } from "@opencode/client/effect/service"
 import { OpenCode } from "@opencode/client/promise"
 import { findSession } from "../../session-target"
 import { errorMessage } from "../../util/error"
+import { resolve } from "@opencode/tui/config"
+
+function readInteractiveConfig(read: Effect.Effect<Config.Info, Error>): Effect.Effect<Config.Info> {
+  return read.pipe(
+    Effect.catch((error) =>
+      Effect.sync(() => {
+        process.stderr.write("Warning: could not read CLI configuration: " + errorMessage(error) + "\n")
+        return {}
+      }),
+    ),
+  )
+}
 
 export default Runtime.handler(Commands, (input) =>
   Effect.gen(function* () {
@@ -52,7 +64,7 @@ export default Runtime.handler(Commands, (input) =>
       mismatch: "replace",
       onStart: (reason, previousVersion) => {
         Queue.offerUnsafe(serviceStarts, { reason, previousVersion })
-        if (reason === "version-mismatch" && preflight.begin(previousVersion)) return
+        if (input.fullscreen && reason === "version-mismatch" && preflight.begin(previousVersion)) return
         process.stderr.write(
           reason === "version-mismatch"
             ? "Restarting background server (version mismatch)...\n"
@@ -61,6 +73,56 @@ export default Runtime.handler(Commands, (input) =>
       },
     }).pipe(Effect.tapError(() => Effect.promise(() => preflight.fail("Could not start the new background service"))))
     const session = Option.getOrUndefined(input.session)
+    const service = server.service
+    const fileSystem = yield* FileSystem.FileSystem
+    const runServicePromise = Effect.runPromiseWith(Context.make(FileSystem.FileSystem, fileSystem))
+    const context = yield* Effect.context<FileSystem.FileSystem>()
+    const runFork = Effect.runForkWith(context)
+    const runPromise = Effect.runPromiseWith(context)
+    if (!input.fullscreen) {
+      const { runMini, validateMiniTerminal } = yield* Effect.promise(() => import("../../mini"))
+      yield* Effect.promise(async () => validateMiniTerminal())
+      const global = yield* Global.Service
+      const resolved = resolve(yield* readInteractiveConfig(config.get()), {
+        terminalSuspend: process.platform !== "win32",
+      })
+      yield* Effect.promise(() =>
+        runMini({
+          server: {
+            endpoint: server.endpoint,
+            local: requestedServer === undefined,
+            reconnect: service ? (signal) => runServicePromise(service.reconnect(), { signal }) : undefined,
+            restart: service ? () => runServicePromise(service.restart()) : undefined,
+          },
+          continue: input.continue,
+          session: Option.getOrUndefined(input.session),
+          fork: input.fork,
+          model: Option.getOrUndefined(input.model),
+          agent: Option.getOrUndefined(input.agent),
+          prompt: Option.getOrUndefined(input.prompt),
+          replayOverride: Option.getOrUndefined(input.replay),
+          replayLimit: Option.getOrUndefined(input.replayLimit),
+          auto: input.auto || input.yolo || input.dangerouslySkipPermissions,
+          tuiConfig: resolved,
+          resolvedConfig: resolved,
+          config: {
+            path: config.path,
+            get: () => runPromise(config.get()) as never,
+            update: (update) => runServicePromise(config.update(update)) as never,
+          },
+          paths: {
+            home: global.home,
+            state: global.state,
+            log: global.log,
+            config: global.config,
+            data: global.data,
+            cache: global.cache,
+            tmp: global.tmp,
+          },
+        }),
+      )
+      return
+    }
     // A missing --session ID becomes the ID of the session the first prompt creates.
     const sessionExists =
       session !== undefined &&
@@ -72,6 +134,11 @@ export default Runtime.handler(Commands, (input) =>
           ),
         catch: (cause) => new Error(errorMessage(cause)),
       })) !== undefined
+    if (input.fork) {
+      if (!input.continue && !session)
+        return yield* Effect.fail(new Error("--fork requires --continue or --session"))
+      if (session && !sessionExists) return yield* Effect.fail(new Error("Session not found"))
+    }
     const updater = yield* Updater.Service
     let installing: string | undefined
     let latest: Updater.RunResult | undefined
@@ -99,12 +166,6 @@ export default Runtime.handler(Commands, (input) =>
       )
     preflight.loading()
     const npm = yield* Npm.Service
-    const fileSystem = yield* FileSystem.FileSystem
-    const runServicePromise = Effect.runPromiseWith(Context.make(FileSystem.FileSystem, fileSystem))
-    const context = yield* Effect.context<FileSystem.FileSystem>()
-    const runFork = Effect.runForkWith(context)
-    const runPromise = Effect.runPromiseWith(context)
-    const service = server.service
     const { run } = yield* Effect.promise(() => import("@opencode/tui"))
     yield* run({
       app: {
@@ -125,9 +186,12 @@ export default Runtime.handler(Commands, (input) =>
           : undefined,
       },
       args: {
-        continue: input.continue,
+        continue: session === undefined ? input.continue : false,
         sessionID: sessionExists ? session : undefined,
         newSessionID: sessionExists ? undefined : session,
+        fork: input.fork,
+        model: Option.getOrUndefined(input.model),
+        agent: Option.getOrUndefined(input.agent),
         prompt: Option.getOrUndefined(input.prompt),
         auto: input.auto || input.yolo || input.dangerouslySkipPermissions,
       },

@@ -19,7 +19,16 @@ import { toolImageCommits, userImageCommits, type ImageCommit } from "./stream-v
 import { messagePrompt } from "./session.shared"
 import { createSubagentTracker, toolCommit, toolFinalPhase, toolNetworkCommit } from "./stream-v2.subagent"
 import { normalizeTool, toolOutputText } from "./tool"
+import { createTpsTracker } from "./tps"
+import {
+  expansionKey,
+  explorationGroupLabel,
+  instructionGroupLabel,
+  instructionPaths,
+  isExplorationTool,
+} from "./transcript"
 import { toolDisplayContent } from "../util/tool-display"
+import type { PendingSession } from "../context/program-status"
 import type {
   FooterApi,
   FooterPatch,
@@ -47,17 +56,25 @@ type StreamInput = {
   readTextFile?: (url: string) => Promise<string>
   location?: LocationRef
   sessionID: string
-  thinking: boolean
-  tools?: boolean
+  thinking: boolean | (() => boolean)
+  tools?: boolean | (() => boolean)
+  toolsCollapsed?: boolean | (() => boolean)
+  grouping?: "auto" | "none" | (() => "auto" | "none")
+  isExpanded?: (key: string) => boolean | undefined
   replay?: boolean
   replayLimit?: number
+  failInitialHydration?: boolean
   footer: FooterApi
   onCommit?: (commit: StreamCommit) => void
   onSessionTitle?: (title: string) => void
+  getSessionTitle?: () => string | undefined
+  onProgramStatus?: (sessions: PendingSession[]) => void
   trace?: Trace
   signal?: AbortSignal
   onCatalogRefresh?: (signal?: AbortSignal) => unknown | Promise<unknown>
   contextLimit?: (model: NonNullable<RunInput["model"]>) => number | undefined
+  autoAccept?: () => boolean
+  onAutoAcceptError?: (error: unknown) => void
 }
 
 export type SessionTurnInput = {
@@ -81,6 +98,8 @@ export type SessionTransport = {
   waitForIdle(): Promise<void>
   interruptActiveTurn(): Promise<void>
   selectSubagent(sessionID: string | undefined): void
+  refreshSubagents?(): void
+  refreshBlockers?(): void
   replayOnResize(input: SessionResizeReplayInput): Promise<boolean>
   close(): Promise<void>
   settleForm?(sessionID: string, formID: string): void
@@ -124,6 +143,7 @@ type ReplayBuffer = {
 type ToolState = {
   part: SessionMessageAssistantTool
   output: string
+  rendered: string
   version: number
   started: boolean
 }
@@ -145,7 +165,10 @@ type State = {
   finishedTools: Set<string>
   toolMessages: Set<string>
   quietText: Map<string, Array<{ partID: string; text: string }>>
+  renderedText: Map<string, number>
   skillMessages: Set<string>
+  instructionMessages: Set<string>
+  runningShells: Map<string, string>
   shellCommands: Map<string, string>
   shellStarted: Set<string>
   shellEnded: Set<string>
@@ -163,6 +186,7 @@ type State = {
   admitted: Set<string>
   stepModel: RunInput["model"]
   activeCompaction?: string
+  tps: ReturnType<typeof createTpsTracker>
 }
 
 export function formatUnknownError(error: unknown): string {
@@ -381,6 +405,8 @@ function eventIDFromMessage(id: SessionMessage.ID) {
   return Event.ID.make(id.replace(/^msg_/, "evt_"))
 }
 
+const AUTO_REPLY_MAX_ATTEMPTS = 3
+const SETTLEMENT_MESSAGE_LIMIT = 200
 const catalogEvents = new Set([
   "provider.updated",
   "model.updated",
@@ -481,6 +507,7 @@ async function resolveSelectedModel(
 }
 
 export async function createSessionTransport(input: StreamInput): Promise<SessionTransport> {
+  const showThinking = () => (typeof input.thinking === "function" ? input.thinking() : input.thinking)
   const controller = new AbortController()
   let sdk = input.sdk
   let generation = 0
@@ -501,7 +528,10 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     finishedTools: new Set(),
     toolMessages: new Set(),
     quietText: new Map(),
+    renderedText: new Map(),
     skillMessages: new Set(),
+    instructionMessages: new Set(),
+    runningShells: new Map(),
     shellCommands: new Map(),
     shellStarted: new Set(),
     shellEnded: new Set(),
@@ -514,6 +544,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     pending: new Map(),
     admitted: new Set(),
     stepModel: undefined,
+    tps: createTpsTracker(),
   }
   let readyResolve!: () => void
   let readyReject!: (error: unknown) => void
@@ -539,22 +570,82 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     attempt.generation === generation &&
     attempt.client === sdk
 
+  function refreshSubagents() {
+    if (state.closed || input.footer.isClosed) return
+    const snapshot = subagents.snapshot()
+    writeSessionOutput(
+      { footer: input.footer, trace: input.trace },
+      { commits: [], updates: [{ type: "stream.subagent", state: snapshot }] },
+    )
+    syncBlockers()
+  }
   const subagents = createSubagentTracker({
     sessionID: input.sessionID,
-    thinking: input.thinking,
+    thinking: showThinking,
     directory: input.location?.directory,
     signal: controller.signal,
-    emit: () => {
-      if (state.closed || input.footer.isClosed) return
-      const snapshot = subagents.snapshot()
-      writeSessionOutput(
-        { footer: input.footer, trace: input.trace },
-        { commits: [], updates: [{ type: "stream.subagent", state: snapshot }] },
-      )
-      syncBlockers()
-    },
+    emit: refreshSubagents,
   })
   controller.signal.addEventListener("abort", () => subagents.close(), { once: true })
+
+  const autoApproved = new Set<string>()
+  const autoAttempts = new Map<string, number>()
+  const autoReply = (request: PermissionRequest) => {
+    if (!input.autoAccept?.()) return false
+    if (request.metadata?.required === true) return false
+    if (autoApproved.has(request.id)) return true
+    const attempts = autoAttempts.get(request.id) ?? 0
+    if (attempts >= AUTO_REPLY_MAX_ATTEMPTS) return false
+    autoAttempts.set(request.id, attempts + 1)
+    autoApproved.add(request.id)
+    void sdk.permission
+      .reply({ sessionID: request.sessionID, decision: "once", requestID: request.id })
+      .catch((error) => {
+        autoApproved.delete(request.id)
+        input.onAutoAcceptError?.(error)
+      })
+    return true
+  }
+  const blockerPermission = () => {
+    const descendant = subagents.snapshot()
+    let manual: PermissionRequest | undefined
+    for (const request of [...state.permissions, ...descendant.permissions]) {
+      if (autoApproved.has(request.id)) continue
+      if (autoReply(request)) continue
+      manual ??= request
+    }
+    return manual
+  }
+
+  const reportProgramStatus = () => {
+    if (!input.onProgramStatus || state.closed) return
+    const descendant = subagents.snapshot()
+    const blocked = pickBlockerView({
+      permission: blockerPermission(),
+      form: state.forms[0] ?? descendant.forms[0] ?? state.globalForms[0],
+    })
+    const title = input.getSessionTitle?.()
+    if (blocked.type === "permission") {
+      input.onProgramStatus([
+        { id: input.sessionID, title, state: "blocked", kind: "permission", message: "Permission needs input" },
+      ])
+      return
+    }
+    if (blocked.type === "form") {
+      input.onProgramStatus([
+        { id: input.sessionID, title, state: "blocked", kind: "question", message: "Input needs response" },
+      ])
+      return
+    }
+    const busy =
+      state.rootActive ||
+      state.wait !== undefined ||
+      state.shellWait !== undefined ||
+      state.runningShells.size > 0 ||
+      state.pending.size > 0 ||
+      descendant.tabs.some((tab) => tab.status === "running")
+    input.onProgramStatus(busy ? [{ id: input.sessionID, title, state: "working" }] : [])
+  }
 
   // The one "go idle" transition, shared by settlement, terminal events, and the
   // interrupt ack so the flag and the paint cannot drift apart.
@@ -563,10 +654,137 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     write([], { phase: "idle", status })
   }
 
-  const write = (commits: StreamCommit[], patch?: Pick<FooterPatch, "phase" | "status" | "usage">) => {
+  const groupingMode = () => {
+    const value = typeof input.grouping === "function" ? input.grouping() : input.grouping
+    return value ?? "none"
+  }
+  type PendingGroup =
+    | {
+        kind: "exploration"
+        id: string
+        firstMessageID: string
+        latest: Map<string, { commit: StreamCommit; name: string }>
+        order: string[]
+        commits: StreamCommit[]
+        extras: StreamCommit[]
+      }
+    | {
+        kind: "instructions"
+        id: string
+        firstMessageID: string
+        paths: Set<string>
+        commits: StreamCommit[]
+      }
+  let pendingGroup: PendingGroup | undefined
+  const toolKeyOf = (commit: StreamCommit) =>
+    `${commit.messageID ?? ""}\u0000${commit.part?.id ?? commit.partID ?? "tool"}`
+  const addExplorationCommit = (commit: StreamCommit) => {
+    const key = toolKeyOf(commit)
+    if (pendingGroup?.kind === "exploration") {
+      if (!pendingGroup.latest.has(key)) pendingGroup.order.push(key)
+      pendingGroup.latest.set(key, { commit, name: commit.tool ?? commit.part?.name ?? "tool" })
+      pendingGroup.commits.push(commit)
+      return
+    }
+    const firstPart = commit.part?.id ?? commit.partID ?? "tool"
+    pendingGroup = {
+      kind: "exploration",
+      id: expansionKey.explorationGroup(commit.messageID ?? "", firstPart),
+      firstMessageID: commit.messageID ?? "",
+      latest: new Map([[key, { commit, name: commit.tool ?? commit.part?.name ?? "tool" }]]),
+      order: [key],
+      commits: [commit],
+      extras: [],
+    }
+  }
+  const addInstructionCommit = (commit: StreamCommit) => {
+    const paths = commit.instruction?.paths ?? []
+    if (pendingGroup?.kind === "instructions") {
+      paths.forEach((path) => pendingGroup!.kind === "instructions" && pendingGroup!.paths.add(path))
+      pendingGroup.commits.push(commit)
+      return
+    }
+    pendingGroup = {
+      kind: "instructions",
+      id: expansionKey.instructionsGroup(commit.messageID ?? ""),
+      firstMessageID: commit.messageID ?? "",
+      paths: new Set(paths),
+      commits: [commit],
+    }
+  }
+  const flushGroup = (output: StreamCommit[]) => {
+    const group = pendingGroup
+    if (!group) return
+    pendingGroup = undefined
+    const expanded = input.isExpanded?.(group.id) === true
+    if (group.kind === "exploration") {
+      const entries = group.order.flatMap((key) => group.latest.get(key) ?? [])
+      const completed = entries.every((entry) => entry.commit.toolState !== "running")
+      const label = explorationGroupLabel(
+        entries.map((entry) => entry.name),
+        completed,
+      )
+      output.push({
+        kind: "tool",
+        source: "tool",
+        phase: "final",
+        text: label,
+        messageID: group.firstMessageID,
+        partID: `group:${group.id}`,
+        group: { id: group.id, kind: "exploration", label, expanded },
+      })
+      if (expanded) output.push(...group.commits, ...group.extras)
+      return
+    }
+    const label = instructionGroupLabel(group.paths.size)
+    output.push({
+      kind: "system",
+      source: "system",
+      phase: "final",
+      text: label,
+      messageID: group.firstMessageID,
+      partID: `group:${group.id}`,
+      group: { id: group.id, kind: "instructions", label, expanded },
+    })
+    if (expanded) output.push(...group.commits)
+  }
+  const processCommits = (commits: StreamCommit[], flush = false) => {
+    if (groupingMode() !== "auto") {
+      if (!pendingGroup) return commits
+      const output: StreamCommit[] = []
+      flushGroup(output)
+      output.push(...commits)
+      return output
+    }
+    const output: StreamCommit[] = []
+    for (const commit of commits) {
+      if (commit.instruction) {
+        if (pendingGroup && pendingGroup.kind !== "instructions") flushGroup(output)
+        addInstructionCommit(commit)
+        continue
+      }
+      if (commit.kind === "tool" && commit.messageID && isExplorationTool(commit.tool ?? commit.part?.name)) {
+        if (pendingGroup && pendingGroup.kind !== "exploration") flushGroup(output)
+        addExplorationCommit(commit)
+        continue
+      }
+      if (pendingGroup?.kind === "exploration" && commit.partID?.endsWith(":network")) {
+        pendingGroup.extras.push(commit)
+        continue
+      }
+      flushGroup(output)
+      output.push(commit)
+    }
+    if (flush) flushGroup(output)
+    return output
+  }
+  const emitOutput = (
+    output: StreamCommit[],
+    patch?: Pick<FooterPatch, "phase" | "status" | "usage" | "tps">,
+  ) => {
     if (state.closed || controller.signal.aborted || input.footer.isClosed) return
     if (!state.initial && state.buffered === undefined)
-      commits.forEach((commit) => {
+      output.forEach((commit) => {
         if (!commit.messageID || !commit.partID || (commit.kind !== "assistant" && commit.kind !== "reasoning")) {
           input.onCommit?.(commit)
           return
@@ -579,8 +797,17 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       })
     writeSessionOutput(
       { footer: input.footer, trace: input.trace },
-      { commits, updates: patch ? [{ type: "stream.patch", patch }] : undefined },
+      { commits: output, updates: patch ? [{ type: "stream.patch", patch }] : undefined },
     )
+    reportProgramStatus()
+  }
+  const write = (
+    commits: StreamCommit[],
+    patch?: Pick<FooterPatch, "phase" | "status" | "usage" | "tps">,
+    flush = false,
+  ) => {
+    if (state.closed || controller.signal.aborted || input.footer.isClosed) return
+    emitOutput(processCommits(commits, flush || patch?.phase === "idle"), patch)
   }
 
   let syncedPending: string[] | undefined
@@ -591,6 +818,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     syncedPending = ids
     input.trace?.write("ui.patch", { pending: prompts.length })
     input.footer.event({ type: "queued.prompts", prompts })
+    reportProgramStatus()
   }
 
   const freshImages = (commits: ImageCommit[], render = true) =>
@@ -647,28 +875,32 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     if (state.closed || controller.signal.aborted || input.footer.isClosed) return
     const descendant = subagents.snapshot()
     const next = pickBlockerView({
-      permission: state.permissions[0] ?? descendant.permissions[0],
+      permission: blockerPermission(),
       form: state.forms[0] ?? descendant.forms[0] ?? state.globalForms[0],
     })
-    if (next.type === "prompt" && state.view.type === "prompt") return
-    if (next.type !== "prompt" && state.view.type === next.type && next.request.id === state.view.request.id) return
-    state.view = next
-    writeSessionOutput(
-      { footer: input.footer, trace: input.trace },
-      {
-        commits: [],
-        updates: [
-          {
-            type: "stream.patch",
-            patch:
-              next.type === "prompt"
-                ? { phase: state.rootActive ? "running" : "idle", status: blockerStatus(next) }
-                : { status: blockerStatus(next) },
-          },
-          { type: "stream.view", view: next },
-        ],
-      },
-    )
+    const unchanged =
+      (next.type === "prompt" && state.view.type === "prompt") ||
+      (next.type !== "prompt" && state.view.type === next.type && next.request.id === state.view.request.id)
+    if (!unchanged) {
+      state.view = next
+      writeSessionOutput(
+        { footer: input.footer, trace: input.trace },
+        {
+          commits: [],
+          updates: [
+            {
+              type: "stream.patch",
+              patch:
+                next.type === "prompt"
+                  ? { phase: state.rootActive ? "running" : "idle", status: blockerStatus(next) }
+                  : { status: blockerStatus(next) },
+            },
+            { type: "stream.view", view: next },
+          ],
+        },
+      )
+    }
+    reportProgramStatus()
   }
 
   const sourcePending = (key: string) =>
@@ -683,11 +915,20 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     }
   }
 
-  const showTools = () => input.tools !== false
+  const showTools = () => (typeof input.tools === "function" ? input.tools() : input.tools !== false)
+  const collapsedTools = () =>
+    typeof input.toolsCollapsed === "function" ? input.toolsCollapsed() : input.toolsCollapsed === true
 
   const rememberToolMessage = (messageID: string) => {
     state.toolMessages.add(messageID)
     state.quietText.delete(messageID)
+  }
+
+  const textRenderKey = (messageID: string, partID: string) => `${messageID}\u0000${partID}`
+  const renderedTextLength = (messageID: string, partID: string) =>
+    state.renderedText.get(textRenderKey(messageID, partID)) ?? 0
+  const markRenderedText = (messageID: string, partID: string, length: number) => {
+    state.renderedText.set(textRenderKey(messageID, partID), length)
   }
 
   const bufferQuietText = (messageID: string, partID: string, text: string, replace: boolean) => {
@@ -706,18 +947,27 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     const parts = state.quietText.get(messageID)
     state.quietText.delete(messageID)
     if (!parts || state.toolMessages.has(messageID)) return
-    write(
-      parts
-        .filter((part) => part.text)
-        .map((part) => ({
-          kind: "assistant" as const,
-          source: "assistant" as const,
-          text: part.text,
-          phase: "progress" as const,
-          messageID,
-          partID: part.partID,
-        })),
-    )
+    const commits = parts.flatMap((part) => {
+      const seen = renderedTextLength(messageID, part.partID)
+      const text = part.text.slice(seen)
+      if (!text) return []
+      markRenderedText(messageID, part.partID, part.text.length)
+      return [{
+        kind: "assistant" as const,
+        source: "assistant" as const,
+        text,
+        phase: "progress" as const,
+        messageID,
+        partID: part.partID,
+      }]
+    })
+    if (commits.length) write(commits)
+  }
+
+  const toolExpansionOverride = (messageID: string, partID: string): boolean | undefined => {
+    const tool = input.isExpanded?.(expansionKey.tool(messageID, partID))
+    if (tool !== undefined) return tool
+    return input.isExpanded?.(expansionKey.message(messageID))
   }
 
   const renderTool = (messageID: string, item: SessionMessageAssistantTool, visible = true) => {
@@ -732,27 +982,38 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     }
     state.toolSources.set(key, part)
     if (part.state.status === "streaming") {
-      state.tools.set(key, { part, output: "", version: 0, started: false })
+      state.tools.set(key, { part, output: "", rendered: "", version: 0, started: false })
       return
     }
+    const expansion = toolExpansionOverride(messageID, part.id)
+    const collapsed = expansion === undefined ? collapsedTools() : !expansion
     const current = state.tools.get(key)
     const output = toolOutputText(part.name, toolDisplayContent(part.state))
     const prefix = current ? output.startsWith(current.output) : false
     const version = current && !prefix ? current.version + 1 : (current?.version ?? 0)
-    const delta = current && prefix ? output.slice(current.output.length) : output
+    const renderedPrefix = current && prefix ? current.rendered : ""
+    const unseen = output.startsWith(renderedPrefix) ? output.slice(renderedPrefix.length) : output
     if (part.state.status === "running") {
       const started = current?.started === true
       const ready = part.name !== "websearch" || typeof part.state.metadata.provider === "string"
-      if (render && !started && ready)
+      const visible = render && !collapsed
+      if (visible && !started && ready)
         write([toolCommit(part, messageID, "start", undefined, input.location?.directory, version)], {
           phase: "running",
           status: `running ${part.name}`,
         })
-      if (render && delta) write([toolCommit(part, messageID, "progress", delta, input.location?.directory, version)])
-      state.tools.set(key, { part, output, version, started: started || (render && ready) })
+      if (visible && unseen)
+        write([toolCommit(part, messageID, "progress", unseen, input.location?.directory, version)])
+      state.tools.set(key, {
+        part,
+        output,
+        rendered: visible ? output : renderedPrefix,
+        version,
+        started: started || (visible && ready),
+      })
       return
     }
-    if (render && !current?.started)
+    if (!collapsed && render && !current?.started)
       write([toolCommit(part, messageID, "start", undefined, input.location?.directory, version)])
     state.finishedTools.add(key)
     state.tools.delete(key)
@@ -764,11 +1025,28 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       if (network) write([network])
       return
     }
+    if (collapsed) {
+      write([
+        {
+          ...toolCommit(part, messageID, "final", undefined, input.location?.directory, version),
+          collapsed: true,
+        },
+        ...images,
+      ])
+      return
+    }
     const phase = toolFinalPhase(part)
-    if (part.state.status === "error" && delta)
-      write([toolCommit(part, messageID, "progress", delta, input.location?.directory, version)])
+    if (part.state.status === "error" && unseen)
+      write([toolCommit(part, messageID, "progress", unseen, input.location?.directory, version)])
     write([
-      toolCommit(part, messageID, phase, phase === "progress" ? delta : undefined, input.location?.directory, version),
+      toolCommit(
+        part,
+        messageID,
+        phase,
+        phase === "progress" ? unseen : undefined,
+        input.location?.directory,
+        version,
+      ),
       ...(network ? [network] : []),
       ...images,
     ])
@@ -799,6 +1077,8 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       state.shellCommands.set(message.shellID, message.command)
       if (state.shellWait?.messageID === message.id) state.shellWait.id = message.shellID
       const completed = message.time.completed !== undefined
+      if (completed) state.runningShells.delete(message.shellID)
+      else if (!state.shellEnded.has(message.shellID)) state.runningShells.set(message.shellID, message.id)
       if (!render) {
         // Suppressed history: mark settled shells rendered so live redelivery
         // stays silent. A still-running shell stays unmarked and renders in
@@ -848,6 +1128,28 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       ])
       return
     }
+    if (message.type === "synthetic") {
+      const paths = instructionPaths(message)
+      if (paths.length === 0) return
+      if (!render) {
+        state.instructionMessages.add(message.id)
+        return
+      }
+      if (state.instructionMessages.has(message.id)) return
+      state.instructionMessages.add(message.id)
+      write(
+        paths.map((path) => ({
+          kind: "system" as const,
+          source: "system" as const,
+          phase: "final" as const,
+          text: `Loaded ${path}`,
+          messageID: message.id,
+          partID: `instruction:${path}`,
+          instruction: { paths: [path] },
+        })),
+      )
+      return
+    }
     if (message.type !== "assistant") return
     state.messageIDs.add(message.id)
     const hasTools = message.content.some((item) => item.type === "tool")
@@ -859,23 +1161,26 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
         const fragment = fragmentRef(message.id, "text", textOrdinal++)
         const visible = render && (showTools() || !hasTools)
         const update = state.fragments.project(fragment, item.text, visible)
-        if (visible && item.text.length > update.previous.length)
-          write([
-            {
-              kind: "assistant",
-              source: "assistant",
-              text: item.text.slice(update.previous.length),
-              phase: "progress",
-              messageID: message.id,
-              partID: fragment.partID,
-            },
-          ])
+        if (visible) {
+          if (item.text.length > update.previous.length)
+            write([
+              {
+                kind: "assistant",
+                source: "assistant",
+                text: item.text.slice(update.previous.length),
+                phase: "progress",
+                messageID: message.id,
+                partID: fragment.partID,
+              },
+            ])
+          markRenderedText(message.id, fragment.partID, item.text.length)
+        }
         continue
       }
       if (item.type === "reasoning") {
         const fragment = fragmentRef(message.id, "reasoning", reasoningOrdinal++)
         const update = state.fragments.project(fragment, item.text, render)
-        if (render && input.thinking && item.text.length > update.previous.length)
+        if (render && showThinking() && item.text.length > update.previous.length)
           write([
             {
               kind: "reasoning",
@@ -906,8 +1211,11 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     }
   }
 
-  const projectedMessages = async (client: OpenCodeClient, signal: AbortSignal) => {
-    const limit = input.replayLimit ?? 200
+  const projectedMessages = async (
+    client: OpenCodeClient,
+    signal: AbortSignal,
+    limit = input.replayLimit ?? 200,
+  ) => {
     const listed: SessionMessageInfo[] = []
     let cursor: string | undefined
     while (true) {
@@ -918,7 +1226,11 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
           : { sessionID: input.sessionID, limit: size, order: "desc" },
         { signal },
       )
-      listed.push(...page.data.filter((message) => replayedTypes.has(message.type)))
+      listed.push(
+        ...page.data.filter(
+          (message) => replayedTypes.has(message.type) || instructionPaths(message).length > 0,
+        ),
+      )
       if (listed.length >= limit || page.data.length < size || !page.cursor.next) return listed.toReversed()
       cursor = page.cursor.next
     }
@@ -942,9 +1254,15 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     }
   }
 
+  const settlementLimit = () => {
+    const configured = input.replayLimit
+    return configured !== undefined && Number.isFinite(configured) ? configured : SETTLEMENT_MESSAGE_LIMIT
+  }
+
   const settleSession = async (initial: OpenCodeClient) => {
     const client = await waitForSession(initial)
-    for (const message of await projectedMessages(client, controller.signal)) renderMessage(message, true)
+    for (const message of await projectedMessages(client, controller.signal, settlementLimit()))
+      renderMessage(message, true)
     paintIdle(blockerStatus(state.view))
     await input.footer.idle()
   }
@@ -988,7 +1306,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
   const hydrate = async (attempt: Attempt, next: { render: boolean; reconnect?: boolean }) => {
     const client = attempt.client
     const options = { signal: attempt.signal }
-    const [projected, pending, permissions, forms, globals, active] = await Promise.all([
+    const [projected, pending, permissions, forms, globals, active, shells] = await Promise.all([
       projectedMessages(client, attempt.signal),
       client.session.inbox.list({ sessionID: input.sessionID }, options),
       client.permission.list({ sessionID: input.sessionID }, options),
@@ -1002,8 +1320,15 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
           )
         : Promise.resolve(undefined),
       client.session.active(options),
+      input.location ? client.shell.list({ location: input.location }, options).then((result) => result.data).catch(() => []) : Promise.resolve([]),
     ])
     if (!current(attempt)) return
+    if (pendingGroup) {
+      const unflushed: StreamCommit[] = []
+      flushGroup(unflushed)
+      if (unflushed.length) emitOutput(unflushed)
+    }
+    pendingGroup = undefined
     state.pending = new Map(
       pending.flatMap((item) => {
         const prompt = pendingPrompt(item)
@@ -1014,6 +1339,36 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     state.permissions = permissions
     pruneToolSources()
     for (const message of projected) renderMessage(message, next.render)
+    const runningShellIDs = new Set<string>()
+    for (const shell of shells) {
+      if (shell.status !== "running" || shell.metadata?.sessionID !== input.sessionID) continue
+      runningShellIDs.add(shell.id)
+      if (state.shellEnded.has(shell.id)) continue
+      state.runningShells.set(shell.id, typeof shell.metadata?.messageID === "string" ? shell.metadata.messageID : "")
+    }
+    if (next.reconnect) {
+      for (const [shellID, messageID] of [...state.runningShells]) {
+        if (!messageID && !runningShellIDs.has(shellID)) state.runningShells.delete(shellID)
+      }
+    }
+    if (next.reconnect && state.runningShells.size > 0) {
+      // The replay window can omit running shells we saw before disconnecting.
+      const projectedIDs = new Set(projected.map((message) => message.id))
+      const outsideReplay = [...state.runningShells].filter(([, messageID]) => messageID && !projectedIDs.has(messageID))
+      const resolved = await Promise.allSettled(
+        outsideReplay.map(async ([shellID, messageID]) => ({
+          shellID,
+          message: await client.session.message.get({ sessionID: input.sessionID, messageID }, options),
+        })),
+      )
+      if (!current(attempt)) return
+      for (const result of resolved) {
+        if (result.status !== "fulfilled") continue
+        const { shellID, message } = result.value
+        if (message.type === "shell" && message.shellID === shellID && message.time.completed !== undefined)
+          state.runningShells.delete(shellID)
+      }
+    }
     state.permissions = await resolvePermissionSources(client, permissions, attempt)
     if (!current(attempt)) return
     pruneToolSources()
@@ -1031,10 +1386,14 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       reconnect: next.reconnect,
     })
     if (!current(attempt)) return
-    write([], {
-      phase: state.rootActive ? "running" : "idle",
-      status: state.rootActive ? "assistant responding" : blockerStatus(state.view),
-    })
+    write(
+      [],
+      {
+        phase: state.rootActive ? "running" : "idle",
+        status: state.rootActive ? "assistant responding" : blockerStatus(state.view),
+      },
+      true,
+    )
     if (!state.rootActive && !next.reconnect) await input.footer.idle()
     if (!current(attempt)) return
   }
@@ -1071,6 +1430,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     subagents.main(client, event, attempt.signal)
     if (event.type === "session.renamed") {
       input.onSessionTitle?.(event.data.title)
+      reportProgramStatus()
       return
     }
     if (event.type === "session.inbox.enqueued") {
@@ -1108,7 +1468,16 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     }
     if (event.type === "session.step.started") {
       state.stepModel = { providerID: event.data.model.providerID, modelID: event.data.model.id }
+      state.tps.started(event.data.started)
       write([], { phase: "running", status: "assistant responding" })
+      return
+    }
+    if (event.type === "session.step.first-token") {
+      state.tps.firstToken(event.created)
+      return
+    }
+    if (event.type === "session.step.streamed") {
+      state.tps.streamed(event.created)
       return
     }
     if (event.type === "session.skill.activated") {
@@ -1164,6 +1533,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       if (wait?.eventID === event.id) wait.id = event.data.shell.id
       if (state.shellStarted.has(event.data.shell.id)) return
       state.shellStarted.add(event.data.shell.id)
+      state.runningShells.set(event.data.shell.id, messageIDFromEvent(event.id))
       write(
         [
           shellCommit(event.data.shell.id, event.data.shell.command, {
@@ -1180,6 +1550,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       return
     }
     if (event.type === "session.shell.ended") {
+      state.runningShells.delete(event.data.shell.id)
       const command = state.shellCommands.get(event.data.shell.id) ?? event.data.shell.command
       const commits: StreamCommit[] = []
       if (!state.shellStarted.has(event.data.shell.id)) {
@@ -1219,6 +1590,11 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
           partID: fragment.partID,
         },
       ])
+      markRenderedText(
+        event.data.assistantMessageID,
+        fragment.partID,
+        state.fragments.value(fragment)?.length ?? event.data.delta.length,
+      )
       return
     }
     if (event.type === "session.text.ended") {
@@ -1241,6 +1617,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
             partID: update.partID,
           },
         ])
+      markRenderedText(event.data.assistantMessageID, update.partID, event.data.text.length)
       return
     }
     if (event.type === "session.reasoning.started") {
@@ -1252,7 +1629,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
         event.data.delta,
       )
       if (!update) return
-      if (input.thinking)
+      if (showThinking())
         write([
           {
             kind: "reasoning",
@@ -1270,7 +1647,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
         fragmentRef(event.data.assistantMessageID, "reasoning", event.data.ordinal),
         event.data.text,
       )
-      if (input.thinking && event.data.text.length > update.previous.length)
+      if (showThinking() && event.data.text.length > update.previous.length)
         write([
           {
             kind: "reasoning",
@@ -1379,6 +1756,8 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     }
     if (event.type === "permission.replied") {
       state.permissions = state.permissions.filter((item) => item.id !== event.data.requestID)
+      autoApproved.delete(event.data.requestID)
+      autoAttempts.delete(event.data.requestID)
       pruneToolSources()
       syncBlockers()
       return
@@ -1403,6 +1782,10 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       const limit = state.stepModel ? input.contextLimit?.(state.stepModel) : undefined
       state.stepModel = undefined
       if (!showTools()) flushQuietText(event.data.assistantMessageID)
+      const tps = state.tps.ended({
+        output: event.data.tokens.output,
+        reasoning: event.data.tokens.reasoning,
+      })
       write([], {
         usage:
           total > 0 || event.data.cost
@@ -1412,31 +1795,40 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
                 cost: event.data.cost || undefined,
               }
             : undefined,
+        tps,
       })
       return
     }
     if (event.type === "session.step.failed") {
       state.stepModel = undefined
+      const tps = state.tps.failed()
       if (!showTools()) flushQuietText(event.data.assistantMessageID)
       const rendered = state.errors.has(event.data.assistantMessageID)
       state.errors.add(event.data.assistantMessageID)
       if (state.wait) state.wait.failureRendered = true
-      if (rendered) return
-      write([
-        {
-          kind: "error",
-          source: "system",
-          text: errorMessage(event.data.error),
-          phase: "start",
-          messageID: event.data.assistantMessageID,
-        },
-      ])
+      if (rendered) {
+        write([], { tps })
+        return
+      }
+      write(
+        [
+          {
+            kind: "error",
+            source: "system",
+            text: errorMessage(event.data.error),
+            phase: "start",
+            messageID: event.data.assistantMessageID,
+          },
+        ],
+        { tps },
+      )
       return
     }
     if (event.type === "session.execution.started") {
       state.executionEpoch++
       state.rootActive = true
-      write([], { phase: "running" })
+      state.tps.reset()
+      write([], { phase: "running", tps: undefined })
       return
     }
     if (
@@ -1562,6 +1954,10 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       })().catch((error) => error)
       state.connected = false
       if (controller.signal.aborted || input.footer.isClosed) return
+      if (state.initial && input.failInitialHydration) {
+        readyReject(error)
+        return
+      }
       input.trace?.write("recv.reconnect", { error: formatUnknownError(error) })
       write([], { phase: "running", status: "reconnecting" })
       if (input.reconnect) {
@@ -1583,6 +1979,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     await ready
   } catch (error) {
     offFooterClose()
+    input.onProgramStatus?.([])
     controller.abort()
     await connection.catch(() => {})
     await settleHydration()
@@ -1627,6 +2024,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     } finally {
       next.signal?.removeEventListener("abort", onAbort)
       if (state.shellWait === active) state.shellWait = undefined
+      reportProgramStatus()
     }
   }
 
@@ -1648,6 +2046,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       failureRendered: false,
     }
     state.wait = active
+    reportProgramStatus()
     const interrupt = () => {
       active.interrupted = true
       void sdk.session.interrupt({ sessionID: input.sessionID, resume: true }).catch(() => {})
@@ -1674,6 +2073,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     } finally {
       next.signal?.removeEventListener("abort", interrupt)
       if (state.wait === active) state.wait = undefined
+      reportProgramStatus()
     }
   }
 
@@ -1699,12 +2099,15 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       state.finishedTools.clear()
       state.toolMessages.clear()
       state.quietText.clear()
+      state.renderedText.clear()
       state.skillMessages.clear()
+      state.instructionMessages.clear()
       state.shellCommands.clear()
       state.shellStarted.clear()
       state.activeCompaction = undefined
       state.shellEnded.clear()
       state.errors.clear()
+      pendingGroup = undefined
       await hydrate(attempt, { render: true })
     } catch (error) {
       failure = error
@@ -1737,6 +2140,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
             if (restored.type === "append") {
               if (restored.suffix)
                 input.footer.append(restored.suffix === text ? row.commit : { ...row.commit, text: restored.suffix })
+              if (row.commit.kind === "assistant") markRenderedText(row.commit.messageID, row.commit.partID, text.length)
               continue
             }
           }
@@ -1746,6 +2150,14 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
             input.footer.append(row.commit)
             continue
           }
+          if (row.commit.instruction && row.commit.messageID && state.instructionMessages.has(row.commit.messageID))
+            continue
+          if (
+            row.commit.group?.kind === "instructions" &&
+            row.commit.messageID &&
+            state.instructionMessages.has(row.commit.messageID)
+          )
+            continue
           if (row.commit.messageID && state.messageIDs.has(row.commit.messageID)) continue
           input.footer.append(row.commit)
         }
@@ -1906,6 +2318,10 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     selectSubagent(sessionID) {
       subagents.select(sdk, sessionID)
     },
+    refreshSubagents,
+    refreshBlockers() {
+      syncBlockers()
+    },
     settleForm(sessionID, formID) {
       if (sessionID === input.sessionID) state.forms = state.forms.filter((item) => item.id !== formID)
       else if (sessionID === "global") state.globalForms = state.globalForms.filter((item) => item.id !== formID)
@@ -1916,6 +2332,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     close() {
       if (!closing) {
         state.closed = true
+        input.onProgramStatus?.([])
         generation++
         offFooterClose()
         controller.abort()

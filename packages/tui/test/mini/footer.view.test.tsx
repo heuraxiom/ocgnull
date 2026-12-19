@@ -1814,6 +1814,105 @@ test("direct footer submits slash autocomplete selections without dispatching sh
   }
 })
 
+test("direct footer slash commands open model, agent, and variant pickers", async () => {
+  const submitted: RunPrompt[] = []
+  const app = await renderFooter({
+    height: 20,
+    commands: [command({ name: "Model", description: "server model command" })],
+    onSubmit: (prompt) => {
+      submitted.push(prompt)
+      return true
+    },
+  })
+
+  try {
+    await app.renderOnce()
+    for (const item of [
+      { command: "/model", title: "Select model" },
+      { command: "/models", title: "Select model" },
+      { command: "/agent", title: "Select agent" },
+      { command: "/agents", title: "Select agent" },
+      { command: "/variant", title: "Select variant" },
+      { command: "/variants", title: "Select variant" },
+      { command: "/thinking", title: "Select variant" },
+      { command: "/effort", title: "Select variant" },
+    ]) {
+      await app.mockInput.typeText(item.command)
+      await app.renderOnce()
+      app.mockInput.pressEnter()
+      await app.renderOnce()
+      expect(app.captureCharFrame()).toContain(item.title)
+      if (item.command === "/agent") app.mockInput.pressKey("c", { ctrl: true })
+      else app.mockInput.pressKey("ESCAPE")
+      await app.renderOnce()
+      expect(app.captureCharFrame()).not.toContain(item.title)
+      expect(app.renderer.currentFocusedEditor?.plainText).toBe("")
+    }
+
+    await app.mockInput.typeText("/mod")
+    await app.renderOnce()
+    app.mockInput.pressKey("TAB")
+    await app.renderOnce()
+    expect(app.captureCharFrame()).toContain("Select model")
+    app.mockInput.pressKey("ESCAPE")
+    await app.renderOnce()
+
+    app.mockInput.pasteBracketedText("/MoDeL")
+    await app.renderOnce()
+    app.mockInput.pressEnter()
+    await app.renderOnce()
+    expect(app.captureCharFrame()).toContain("Select model")
+    app.mockInput.pressKey("c", { ctrl: true })
+    await app.renderOnce()
+    expect(app.captureCharFrame()).not.toContain("Select model")
+    expect(app.renderer.currentFocusedEditor?.plainText).toBe("")
+    expect(submitted).toEqual([])
+  } finally {
+    app.cleanup()
+  }
+})
+
+test("direct footer rejects local slash pickers when queued and leaves shell commands alone", async () => {
+  const submitted: RunPrompt[] = []
+  const statuses: string[] = []
+  const app = await renderFooter({
+    height: 20,
+    onSubmit: (prompt) => {
+      submitted.push(prompt)
+      return true
+    },
+    onStatus: (status) => statuses.push(status),
+  })
+
+  try {
+    await app.renderOnce()
+    await app.mockInput.typeText("/model")
+    await app.renderOnce()
+    app.mockInput.pressKey("x", { ctrl: true })
+    app.mockInput.pressEnter()
+    await app.renderOnce()
+    expect(app.captureCharFrame()).not.toContain("Select model")
+    expect(statuses).toContain("this prompt cannot be queued")
+    expect(app.renderer.currentFocusedEditor?.plainText).toBe("/model")
+    app.mockInput.pressKey("c", { ctrl: true })
+    await app.renderOnce()
+    expect(app.renderer.currentFocusedEditor?.plainText).toBe("")
+    app.mockInput.pressKey("!")
+    await app.mockInput.typeText("/model")
+    await app.renderOnce()
+    app.mockInput.pressKey("x", { ctrl: true })
+    app.mockInput.pressEnter()
+    await app.renderOnce()
+    expect(app.captureCharFrame()).not.toContain("Select model")
+    expect(app.renderer.currentFocusedEditor?.plainText).toBe("/model")
+    app.mockInput.pressEnter()
+    await app.renderOnce()
+    expect(submitted).toMatchObject([{ text: "/model", mode: "shell" }])
+  } finally {
+    app.cleanup()
+  }
+})
+
 test("direct footer closes settings with ctrl-c instead of arming exit", async () => {
   const app = await renderFooter({ height: 20 })
 
@@ -2001,6 +2100,10 @@ test.each([8, 12])("production footer grows for wrapped instructions in %i rows"
         splash: "show",
         work_spinner: "block-soft-slide",
         mono: false,
+        scrollback: "windowed",
+        grouping: "auto",
+        markdown: "rendered",
+        tps: true,
       },
     },
     onPermissionReply: () => {},
@@ -2069,6 +2172,10 @@ test.each(["ctrl+i", "none"])("takeovers preserve configured shortcuts with hidd
       splash: "show",
       work_spinner: "block-soft-slide",
       mono: false,
+      scrollback: "windowed",
+      grouping: "auto",
+      markdown: "rendered",
+      tps: true,
     },
   })
   try {
@@ -2406,6 +2513,10 @@ test("direct footer hides routine activity and shows explicit notices", async ()
       splash: "show",
       work_spinner: "block-soft-slide",
       mono: true,
+      scrollback: "windowed",
+      grouping: "auto",
+      markdown: "rendered",
+      tps: true,
     },
     mono: true,
     onStatus: (value) => (status = value),
@@ -2688,5 +2799,85 @@ test("direct variant panel renders current variant selector", async () => {
     expectPaletteList(list, 1)
   } finally {
     app.renderer.destroy()
+  }
+})
+
+test("command panel exposes settings, configured shortcuts, and session lookup", async () => {
+  let chosen: string | undefined
+  let opened: string | undefined
+  const sessionID = "ses_12345678901234567890123456"
+  const app = await testRender(
+    () => (
+      <box width={100} height={RUN_COMMAND_PANEL_ROWS}>
+        <RunCommandMenuBody
+          theme={() => RUN_THEME_FALLBACK.footer}
+          commands={() => []}
+          subagents={() => []}
+          queued={() => []}
+          variants={() => []}
+          variantCycle="ctrl+t"
+          shortcutFor={(id) => (id === "prompt.editor" ? "ctrl+e" : undefined)}
+          resolveSession={async (id) =>
+            id === sessionID
+              ? { id, title: "Fix login", directory: "/repo/app", project: "App", archived: true }
+              : undefined
+          }
+          onSession={(session) => {
+            opened = session.id
+          }}
+          onSetting={(setting) => {
+            chosen = setting.title
+          }}
+          onClose={() => {}}
+          onAgent={() => {}}
+          onModel={() => {}}
+          onEditor={() => {}}
+          onSubagent={() => {}}
+          onQueued={() => {}}
+          onVariant={() => {}}
+          onVariantCycle={() => {}}
+          onStatus={() => {}}
+          onSettings={() => {}}
+          onCommand={() => {}}
+          onNew={() => {}}
+          onExit={() => {}}
+        />
+      </box>
+    ),
+    { width: 100, height: RUN_COMMAND_PANEL_ROWS + 1 },
+  )
+  try {
+    await app.renderOnce()
+    expect(app.captureCharFrame()).toContain("ctrl+e")
+    await app.mockInput.typeText("large pastes")
+    await app.renderOnce()
+    expect(app.captureCharFrame()).toContain("Large pastes")
+    app.mockInput.pressEnter()
+    expect(chosen).toBe("Large pastes")
+    app.mockInput.pressKey("u", { ctrl: true })
+    await app.mockInput.typeText(sessionID)
+    await app.renderOnce()
+    await Bun.sleep(1)
+    await app.renderOnce()
+    const frame = app.captureCharFrame()
+    expect(frame).toContain("Fix login")
+    expect(frame).toContain("archived")
+    app.mockInput.pressEnter()
+    expect(opened).toBe(sessionID)
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("statusline shows streaming tokens per second only when enabled", async () => {
+  const app = await renderFooter({ state: { tps: 12.34 }, height: 8 })
+  try {
+    await app.renderOnce()
+    expect(app.captureCharFrame()).toContain("12.3 tok/s")
+    app.setMiniSettings({ ...resolveMiniSettings(), tps: false })
+    await app.renderOnce()
+    expect(app.captureCharFrame()).not.toContain("tok/s")
+  } finally {
+    app.cleanup()
   }
 })

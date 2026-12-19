@@ -18,6 +18,7 @@ import { useRenderer } from "@opentui/solid"
 import {
   createComputed,
   createContext,
+  createEffect,
   createMemo,
   createSignal,
   onCleanup,
@@ -94,20 +95,21 @@ function Provider(props: ParentProps<{ config?: KeymapConfig }>) {
     registerEditBufferCommands(keymap, renderer),
     registerTextareaMappingSuspension(keymap, renderer),
   ]
-  const leader = config.keybinds.get("leader")?.[0]?.key
-  if (leader) {
-    dispose.push(
-      registerTimedLeader(keymap, {
-        trigger: leader,
-        name: "leader",
-        timeoutMs: config.leader?.timeout ?? ("leader_timeout" in config ? config.leader_timeout : undefined) ?? 2000,
-      }),
-      // A leader sequence with no reachable command must not type its last key into the focused input.
-      keymap.intercept("key:after", (context) => {
-        if (context.reason === "sequence-miss" && context.sequence[0]?.tokenName === "leader") context.consume()
-      }),
-    )
-  }
+  createEffect(() => {
+    const leader = config.keybinds.get("leader")?.[0]?.key
+    if (!leader) return
+    const timeoutMs =
+      config.leader?.timeout ?? ("leader_timeout" in config ? config.leader_timeout : undefined) ?? 2000
+    const removeLeader = registerTimedLeader(keymap, { trigger: leader, name: "leader", timeoutMs })
+    // A leader sequence with no reachable command must not type its last key into the focused input.
+    const removeIntercept = keymap.intercept("key:after", (context) => {
+      if (context.reason === "sequence-miss" && context.sequence[0]?.tokenName === "leader") context.consume()
+    })
+    onCleanup(() => {
+      removeLeader()
+      removeIntercept()
+    })
+  })
   onCleanup(() => {
     dispose.reverse().forEach((item) => item())
     mode.dispose()
@@ -198,13 +200,24 @@ export interface Keymap {
   intercept: OpenTuiKeymap["intercept"]
   /** Returns whether an event matches the configured leader key. */
   isLeader(event: KeyEvent): boolean
+  /** Returns whether an event matches any configured binding for the given command. */
+  matches(event: KeyEvent, id: string): boolean
 }
 
 function use(): Keymap {
   const value = useValue()
   const enabled = useInteractivity()
-  const leader = value.config.keybinds.get("leader")?.[0]?.key
-  const isLeader = leader ? value.keymap.createKeyMatcher(leader) : () => false
+  let matcherLeader: unknown
+  let matcher: ((event: KeyEvent) => boolean) | undefined
+  const isLeader = (event: KeyEvent) => {
+    const leader = value.config.keybinds.get("leader")?.[0]?.key
+    if (!leader) return false
+    if (leader !== matcherLeader) {
+      matcherLeader = leader
+      matcher = value.keymap.createKeyMatcher(leader)
+    }
+    return matcher?.(event) === true
+  }
   return {
     dispatch(id, input) {
       value.dispatch(id, input)
@@ -218,6 +231,20 @@ function use(): Keymap {
     },
     intercept: value.keymap.intercept.bind(value.keymap),
     isLeader,
+    matches(event, id) {
+      for (const binding of value.config.keybinds.get(id)) {
+        const keys = typeof binding.key === "string" ? binding.key.split(",").map((key) => key.trim()) : [binding.key]
+        for (const key of keys) {
+          if (!key) continue
+          try {
+            if (value.keymap.createKeyMatcher(key)(event) === true) return true
+          } catch {
+            // Multi-step or leader sequences are matched by the keymap itself, not a single-event probe.
+          }
+        }
+      }
+      return false
+    },
   }
 }
 
@@ -410,6 +437,12 @@ function useCommands(): Accessor<readonly KeymapCommand[]> {
   )
 }
 
+function useCommandsOptional(): Accessor<readonly KeymapCommand[]> {
+  const value = useContext(Context)
+  if (!value) return () => []
+  return useCommands()
+}
+
 function usePendingSequence() {
   useValue()
   return useKeymapSelector((keymap) => keymap.getPendingSequence())
@@ -470,6 +503,7 @@ export const Keymap = {
   useShortcut,
   useLeaderActive,
   useCommands,
+  useCommandsOptional,
   usePendingSequence,
   useActiveKeys,
   useState,

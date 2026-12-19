@@ -12,6 +12,7 @@ import { Npm } from "@opencode/util/npm"
 import { Host } from "@opencode/plugin/host"
 import { fileURLToPath } from "node:url"
 import { discoverPluginTargets, localPluginDirectories, localSource } from "@opencode/tui/plugin/discovery"
+import { readTuiConfig } from "./inventory"
 
 export default Runtime.handler(
   Commands.commands.plugin.commands.list,
@@ -21,12 +22,12 @@ export default Runtime.handler(
     const response = yield* Effect.promise(() => client.plugin.list({ location: { directory: process.cwd() } }))
     const config = yield* Config.Service
     const global = yield* Global.Service
-    const info = yield* config.get()
+    const info = yield* readTuiConfig()
     const discovered = yield* Effect.promise(() =>
       localPluginDirectories(process.cwd(), global.config).then(discoverPluginTargets),
     )
     const npm = yield* Npm.Service
-    const configured = yield* Effect.forEach([...(info.plugins ?? []), ...discovered], (entry) =>
+    const configured = yield* Effect.forEach([...(info?.plugins ?? []), ...discovered], (entry) =>
       Effect.gen(function* () {
         const target = typeof entry === "string" ? entry : entry.package
         if (target.startsWith("-") || target === "*" || target.endsWith(".*") || target.startsWith("opencode."))

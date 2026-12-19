@@ -381,7 +381,7 @@ function runInNamespace(command, program) {
   return spawnSync(bin, [...args, "/usr/bin/python3", "-I", "-c", program], {
     env: { PATH: "/usr/sbin:/sbin:/usr/bin:/bin", LANG: "C.UTF-8" },
     encoding: "utf-8",
-    timeout: 45000,
+    timeout: 60000,
   })
 }
 
@@ -690,7 +690,7 @@ with socket.socket() as s:
     s.connect_ex(("127.0.0.1", 18123))
 os.execv(sys.argv[1], sys.argv[1:])
 """, *command]
-    result = run_fixture(command, env, ${JSON.stringify(opts.cwd || path.join(dir, "ws"))}, mock.pid if mock else None)
+    result = run_fixture(command, env, ${JSON.stringify(opts.cwd || path.join(dir, "ws"))}, mock.pid if mock else None, timeout=${opts.timeoutSeconds || 30})
     time.sleep(0.6)
     print(json.dumps(result))
 finally:
@@ -706,7 +706,7 @@ finally:
     proc = spawnSync("sandbox-exec", ["-p", MACOS_SB_PROFILE, "python3", "-c", runner], {
       env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" },
       encoding: "utf-8",
-      timeout: 45000,
+      timeout: 60000,
     })
   } else {
     stopSandboxTest("No platform sandbox selected")
@@ -791,9 +791,10 @@ const LOCAL_MOCK_CONFIG = JSON.stringify({
   const ptyCmd = `
 set -e
 "${BIN}" --standalone run --model local-mock/mock-model --title "code" "show code" >/dev/null
-python3 -I "${path.join(ROOT, "scripts", "runtime_fixture.py")}" "${BIN}" --standalone -c
+python3 -I "${path.join(ROOT, "scripts", "runtime_fixture.py")}" --inline-ready "${BIN}" --standalone -c
+python3 -I "${path.join(ROOT, "scripts", "runtime_fixture.py")}" "${BIN}" --fullscreen --standalone -c
 `
-  const r = runSandboxed("tui_pty", ptyCmd, { withMock: true, mockMode: "code", withWsCanary: true })
+  const r = runSandboxed("tui_pty", ptyCmd, { withMock: true, mockMode: "code", withWsCanary: true, timeoutSeconds: 52 })
   const clean =
     r.rc === 0 &&
     r.mockReqs.length >= 1 &&

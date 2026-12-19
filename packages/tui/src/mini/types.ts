@@ -77,10 +77,20 @@ export type RunProvider = {
 
 export type RunDelivery = SessionInbox.Delivery
 
+export type RunPastedText = {
+  text: string
+  source: {
+    start: number
+    end: number
+    text: string
+  }
+}
+
 export type RunPrompt = {
   messageID?: string
   text: string
   parts: RunPromptPart[]
+  pasted?: RunPastedText[]
   delivery?: RunDelivery
   mode?: "shell"
   command?: {
@@ -110,6 +120,12 @@ export type RunAgent = {
 
 export type RunReference = ReferenceListOutput["data"][number]
 
+export type RunSkill = {
+  id: string
+  name: string
+  description?: string
+}
+
 export type RunInput = {
   sdk: OpenCodeClient
   location: LocationGetOutput
@@ -118,6 +134,39 @@ export type RunInput = {
   variant: string | undefined
   files: RunFilePart[]
   demo?: boolean
+}
+
+export type MiniHostPaths = {
+  home: string
+  state?: string
+  config?: string
+  data?: string
+  cache?: string
+  tmp?: string
+  log?: string
+}
+
+export type MiniApp = {
+  name: string
+  version: string
+  channel: string
+  highlights?: ReadonlyArray<{ readonly title: string; readonly body: string }>
+}
+
+export type MiniServerService = {
+  reconnect(signal: AbortSignal): Promise<{
+    api: OpenCodeClient
+    url?: string
+    headers?: Record<string, string>
+  }>
+  restart?(): Promise<void>
+}
+
+export type MiniServer = {
+  url?: string
+  headers?: Record<string, string>
+  local?: boolean
+  service?: MiniServerService
 }
 
 export type MiniHost = {
@@ -140,9 +189,14 @@ export type MiniHost = {
       stdin: NodeJS.ReadStream
     }): Promise<string | undefined>
   }
-  paths: {
-    home: string
+  paths: MiniHostPaths
+  app?: MiniApp
+  server?: MiniServer
+  environment?: {
+    variables?: Readonly<Record<string, string>>
+    localServer?: boolean
   }
+  auto?: boolean
   signals: {
     sigint: {
       subscribe(listener: () => void): () => void
@@ -166,6 +220,106 @@ export type MiniHost = {
   }
 }
 
+export type InlineRoute =
+  | { type: "session"; sessionID: string; prompt?: RunPrompt }
+  | { type: "home"; location?: LocationRef; prompt?: RunPrompt }
+
+export type InlineSelection = {
+  agent?: string
+  model?: { providerID: string; modelID: string }
+  variant?: string | undefined
+}
+
+export type InlinePromptInput = {
+  text?: string
+  skill?: string
+  mode?: "normal" | "shell"
+  prompt?: RunPrompt
+  append?: boolean
+}
+
+export type InlineToast = {
+  title?: string
+  message: string
+  variant?: "info" | "success" | "warning" | "error"
+  duration?: number
+}
+
+export type InlineSessionMatch = {
+  id: string
+  title: string
+  directory: string
+  project?: string
+  archived: boolean
+}
+
+export type InlineController = {
+  open(name: string, props?: Record<string, unknown>): boolean
+  resolveSession(query: string): Promise<InlineSessionMatch | undefined>
+  openSession(sessionID: string): void
+  close(): void
+  command(name: string, args: string): boolean | Promise<boolean>
+  dispatch(id: string, input?: string): void
+  notify(input: InlineToast): void
+  attention(input: {
+    title?: string
+    message: string
+    notification?: boolean
+    sound?: "default" | "question" | "permission" | "error" | "done" | "subagent_done"
+  }): Promise<void>
+  appendPrompt(prompt: InlinePromptInput): void
+  clearPrompt(): void
+  setRoute(route: InlineRoute): void
+  setSelection(selection: InlineSelection): void
+  getConfig(): Config.Resolved | undefined
+}
+
+export type InlineConfigService = {
+  readonly path?: string
+  readonly get: () => Promise<Config.Info>
+  readonly update: (update: (draft: any) => void) => Promise<Config.Info>
+}
+
+export type InlineSetup = {
+  sdk: OpenCodeClient
+  server: MiniServer
+  directory: string
+  app: MiniApp
+  paths: {
+    cwd: string
+    home: string
+    state: string
+    worktree: string
+    config: string
+    tmp?: string
+  }
+  environment?: {
+    variables?: Readonly<Record<string, string>>
+    localServer?: boolean
+  }
+  config: Config.Resolved
+  configService?: InlineConfigService
+  auto?: boolean
+  onNavigate: (route: InlineRoute) => boolean | void | Promise<boolean | void>
+  onSelection: (selection: InlineSelection) => void
+  onExitRequest?: () => boolean
+  onPromptSubmit?: () => void
+  onReplay?: () => void
+  onConfigChange?: (config: Config.Resolved) => void
+  registerConfigUpdater?: (fn: (update: (draft: any) => void) => Promise<Config.Info>) => void
+  registerEditorContext?: (fn: () => { text: string; sent: () => void } | undefined) => void
+  onPromptHistory?: (api: { entries: () => RunPrompt[]; append: (prompt: RunPrompt) => void }) => void
+  onEditorContextLabel?: (label: string | undefined) => void
+  onSessionTitle?: (title?: string) => void
+  onSessionLocation?: (location: LocationRef) => void
+  onPromptInsert?: (prompt: InlinePromptInput) => void
+  onPromptClear?: () => void
+  onSessionDraft?: (sessionID: string, prompt: RunPrompt) => void
+  onEditorContextPending?: (pending: boolean) => void
+  onOverlayChange?: (open: boolean) => void
+  onGoalStatus?: (goal?: string) => void
+}
+
 // The semantic role of a scrollback entry. Maps 1:1 to theme colors.
 export type EntryKind = "system" | "user" | "assistant" | "reasoning" | "tool" | "error"
 
@@ -180,9 +334,11 @@ export type FooterState = {
   notice: string
   model: string
   usage: { tokens: number; percent?: number; cost?: number } | undefined
+  tps?: number
   first: boolean
   interrupt: number
   exit: number
+  goal?: string
 }
 
 // A partial update to FooterState. The footer merges this onto the current state.
@@ -348,6 +504,7 @@ export type FooterEvent =
       type: "catalog"
       agents: RunAgent[]
       references: RunReference[]
+      skills?: RunSkill[]
       commands?: RunCommand[]
     }
   | {
@@ -413,13 +570,17 @@ export type RunTuiConfig = Pick<
 
 export type MiniSettings = {
   thinking: "show" | "hide"
-  tools: "show" | "hide"
+  tools: "show" | "collapsed" | "hide"
   shell_output: "show" | "hide"
   turn_summary: "show" | "hide"
   footer: "show" | "hide"
   splash: "show" | "hide"
   work_spinner: Config.MiniWorkSpinner
   mono: boolean
+  scrollback: "windowed" | "full"
+  grouping: "auto" | "none"
+  markdown: "rendered" | "source"
+  tps: boolean
 }
 
 export type MiniVerbosity = "quiet" | "default" | "everything"
@@ -461,6 +622,16 @@ export type StreamCommit = {
   shell?: {
     command: string
   }
+  collapsed?: boolean
+  group?: {
+    id: string
+    kind: "exploration" | "instructions"
+    label: string
+    expanded: boolean
+  }
+  instruction?: {
+    paths: string[]
+  }
 }
 
 export type LocalReplayRow = {
@@ -472,6 +643,7 @@ export type LocalReplayRow = {
 // touch the renderer directly -- they go through this interface.
 export type FooterApi = {
   readonly isClosed: boolean
+  readonly inline?: InlineController
   onPrompt(fn: (input: RunPrompt) => void): () => void
   onClose(fn: () => void): () => void
   event(next: FooterEvent): void
@@ -479,4 +651,15 @@ export type FooterApi = {
   idle(): Promise<void>
   close(): void
   destroy(): void
+  setInlineRoute?(route: InlineRoute): void
+  setInlineSelection?(selection: InlineSelection): void
+  setInlineConfig?(config: Config.Resolved): void
+  setConfig?(config: Config.Resolved): Promise<void> | void
+  appendPrompt?(prompt: InlinePromptInput): void
+  getPrompt?(): RunPrompt | undefined
+  getPromptCursor?(): number | undefined
+  replacePrompt?(prompt: RunPrompt, cursor?: number): void
+  submitPrompt?(): void
+  setPromptHistory?(api: { entries: () => RunPrompt[]; append: (prompt: RunPrompt) => void } | undefined): void
+  setEditorContextLabel?(label: string | undefined): void
 }

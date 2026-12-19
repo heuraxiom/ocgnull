@@ -85,7 +85,7 @@ import { useLocation } from "../../context/location"
 import { useArgs } from "../../context/args"
 import { Keymap, type KeymapCommand } from "../../context/keymap"
 import { useInteractivity } from "../../context/interactivity"
-import { abbreviateHome } from "../../runtime"
+import { abbreviateHome } from "../../util/path-format"
 import { Slot } from "../../plugin/render"
 import type { SessionInbox } from "@opencode/schema/session-inbox"
 import {
@@ -1054,10 +1054,16 @@ export function Prompt(props: PromptProps) {
         enabled: !!store.prompt.text,
         run: () => {
           if (!store.prompt.text) return
-          stash.push({ prompt: { ...store.prompt, mode: store.mode } })
-          resetComposer()
-          setStore("mode", "normal")
-          dialog.clear()
+          void stash
+            .push({ prompt: { ...store.prompt, mode: store.mode } })
+            .then(() => {
+              resetComposer()
+              setStore("mode", "normal")
+              dialog.clear()
+            })
+            .catch((error: unknown) => {
+              toast.show({ title: "Failed to stash prompt", message: errorMessage(error), variant: "error" })
+            })
         },
       },
       {

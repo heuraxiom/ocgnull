@@ -5,6 +5,7 @@ import {
   isCompactCommand,
   isExitCommand,
   isNewCommand,
+  localSlashAction,
   movePromptHistory,
   promptAppend,
   pushPromptHistory,
@@ -69,6 +70,23 @@ describe("run prompt shared", () => {
     expect(isCompactCommand("/compact")).toBe(true)
     expect(isCompactCommand(" /COMPACT ")).toBe(true)
     expect(isCompactCommand("/summarize")).toBe(false)
+  })
+
+  test("maps local action commands and aliases", () => {
+    expect(localSlashAction("/settings")).toBe("settings")
+    expect(localSlashAction("/model")).toBe("model")
+    expect(localSlashAction(" /MODELS ")).toBe("model")
+    expect(localSlashAction("/agent")).toBe("agent")
+    expect(localSlashAction("/agents")).toBe("agent")
+    expect(localSlashAction("/variant")).toBe("variant")
+    expect(localSlashAction("/variants")).toBe("variant")
+    expect(localSlashAction("/thinking")).toBe("variant")
+    expect(localSlashAction("/effort")).toBe("variant")
+    expect(localSlashAction("/model fast")).toBeUndefined()
+    expect(localSlashAction("model")).toBeUndefined()
+    expect(localSlashAction("/constructor")).toBeUndefined()
+    expect(localSlashAction("/__proto__")).toBeUndefined()
+    expect(localSlashAction("/toString")).toBeUndefined()
   })
 })
 

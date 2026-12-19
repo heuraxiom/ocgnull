@@ -8,9 +8,11 @@
 //
 // Also wires SIGINT so Ctrl-c clears a live prompt draft first, then falls
 // back to the usual two-press exit sequence through RunFooter.requestExit().
+import os from "node:os"
 import path from "path"
 import {
   CliRenderEvents,
+  RendererControlState,
   buildKittyKeyboardFlags,
   type CliRenderer,
   type ScrollbackWriter,
@@ -25,6 +27,11 @@ import type {
   FooterApi,
   FormCancel,
   FormReply,
+  InlineConfigService,
+  InlinePromptInput,
+  InlineRoute,
+  InlineSelection,
+  InlineSetup,
   MiniSettingChange,
   MiniSettings,
   MiniHost,
@@ -34,10 +41,13 @@ import type {
   RunInput,
   RunPrompt,
   RunReference,
+  RunSkill,
   RunTuiConfig,
 } from "./types"
+import type { Config } from "../config"
 import { resolveMiniSettings } from "./runtime.boot"
 import { formatModelLabel } from "./variant.shared"
+import { createProgramStatusController, type PendingSession } from "../context/program-status"
 
 const FOOTER_HEIGHT = 4
 
@@ -59,6 +69,7 @@ export type LifecycleInput = {
   findFiles: (query: string) => Promise<string[]>
   agents: RunAgent[]
   references: RunReference[]
+  skills: RunSkill[]
   sessionID: string
   sessionTitle?: string
   getSessionID?: () => string | undefined
@@ -68,6 +79,22 @@ export type LifecycleInput = {
   model: RunInput["model"]
   variant: string | undefined
   tuiConfig: RunTuiConfig | Promise<RunTuiConfig>
+  sdk?: RunInput["sdk"]
+  resolvedConfig?: Config.Resolved
+  configService?: InlineConfigService
+  onInlineNavigate?: (route: InlineRoute) => boolean | void | Promise<boolean | void>
+  onInlineSelection?: (selection: InlineSelection) => void
+  onInlineConfigChange?: (config: Config.Resolved) => void
+  onInlineSessionTitle?: (title?: string) => void
+  onInlineSessionLocation?: (location: import("@opencode/client/promise").LocationRef) => void
+  onInlineConfigUpdater?: (fn: (update: (draft: any) => void) => Promise<Config.Info>) => void
+  onInlineEditorContext?: (fn: () => { text: string; sent: () => void } | undefined) => void
+  onInlinePromptHistory?: (api: { entries: () => RunPrompt[]; append: (prompt: RunPrompt) => void }) => void
+  onInlineEditorContextLabel?: (label: string | undefined) => void
+  onInlineReplay?: () => void
+  onPromptInsert?: (prompt: InlinePromptInput) => void
+  onPromptClear?: () => void
+  onInlineSessionDraft?: (sessionID: string, prompt: RunPrompt) => void
   onMiniSettingChange?: (change: MiniSettingChange) => Promise<MiniSettings>
   onPermissionReply: (input: PermissionReply) => void | Promise<void>
   onFormReply: (input: FormReply) => void | Promise<void>
@@ -87,6 +114,9 @@ export type Lifecycle = {
   onResize(fn: () => void): () => void
   refreshTheme(): void
   setTitle(title?: string): void
+  setTerminalTitleEnabled?(enabled: boolean): void
+  setProgramStatus?(sessions: PendingSession[]): void
+  clearProgramStatus?(): void
   resetForReplay(): Promise<void>
   close(input: { showExit: boolean; sessionTitle?: string; sessionID?: string; history?: RunPrompt[] }): Promise<void>
 }
@@ -181,10 +211,40 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
   const currentMode = () => appearance.current() ?? renderer.themeMode ?? "dark"
   startup.follow(currentMode)
   await renderer.waitForThemeMode(300)
+  const programStatus = createProgramStatusController({
+    renderer: {
+      setProgramStatus: (status) => !renderer.isDestroyed && renderer.setProgramStatus(status),
+    },
+  })
+  let editorContextPending = false
+  let titleEnabled = input.resolvedConfig?.terminal?.title ?? true
+  let currentTitle: string | undefined = input.sessionTitle
+  let titleOwned = false
+  const renderTitle = () => {
+    if (!titleEnabled) {
+      if (titleOwned && renderer.controlState !== RendererControlState.EXPLICIT_SUSPENDED) {
+        setTerminalTitle(renderer, "")
+        titleOwned = false
+      }
+      return
+    }
+    titleOwned = true
+    if (!currentTitle || isFallbackTitle(currentTitle)) {
+      const basename = input.host.platform === "win32" ? path.win32.basename : path.posix.basename
+      setTerminalTitle(renderer, basename(input.getDirectory()) || "Session")
+      return
+    }
+    const chars = Array.from(currentTitle)
+    setTerminalTitle(renderer, chars.length > 40 ? chars.slice(0, 37).join("") + "…" : currentTitle)
+  }
   const setTitle = (title?: string) => {
-    if (input.host.platform !== "linux") return
-    if (!title || isFallbackTitle(title)) return setTerminalTitle(renderer, path.basename(input.getDirectory()) || "Session")
-    setTerminalTitle(renderer, title.length > 40 ? title.slice(0, 37) + "…" : title)
+    currentTitle = title
+    renderTitle()
+  }
+  const setTerminalTitleEnabled = (enabled: boolean) => {
+    if (titleEnabled === enabled) return
+    titleEnabled = enabled
+    renderTitle()
   }
   setTitle(input.sessionTitle)
   const theme = await resolveRunTheme(renderer, tuiConfig.theme, mono, currentMode)
@@ -197,12 +257,64 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
   let closed = false
   let sigintRegistered = false
   let detachSigintListener: (() => void) | undefined
+  let footer: InstanceType<typeof RunFooter> | undefined
+  const inline =
+    input.host.server && input.sdk
+      ? ({
+          sdk: input.sdk,
+          server: input.host.server,
+          directory: input.getDirectory(),
+          app: input.host.app ?? {
+            name: process.env.OCGNULL_CLIENT || "ocgnull",
+            version: input.host.version,
+            channel: process.env.OCGNULL_TUI_CHANNEL || "local",
+          },
+          paths: {
+            cwd: input.getDirectory(),
+            home: input.host.paths.home,
+            state: input.host.paths.state ?? path.join(input.host.paths.home, ".local", "state", "ocgnull"),
+            config: input.host.paths.config ?? path.join(input.host.paths.home, ".config", "ocgnull"),
+            worktree:
+              input.host.paths.data !== undefined
+                ? path.join(input.host.paths.data, "worktree")
+                : path.join(input.host.paths.home, ".local", "share", "ocgnull", "worktree"),
+            tmp: input.host.paths.tmp ?? os.tmpdir(),
+          },
+          environment: input.host.environment,
+          config: input.resolvedConfig ?? (tuiConfig as unknown as Config.Resolved),
+          configService: input.configService,
+          auto: input.host.auto,
+          onNavigate: (route: InlineRoute) => input.onInlineNavigate?.(route),
+          onSelection: (selection: InlineSelection) => input.onInlineSelection?.(selection),
+          onExitRequest: () => footer?.requestExit() ?? false,
+          onPromptSubmit: () => footer?.submitPrompt?.(),
+          onReplay: () => input.onInlineReplay?.(),
+          onConfigChange: (next: Config.Resolved) => input.onInlineConfigChange?.(next),
+          onSessionTitle: (title?: string) => input.onInlineSessionTitle?.(title),
+          onSessionLocation: (location) => input.onInlineSessionLocation?.(location),
+          registerConfigUpdater: (fn: (update: (draft: any) => void) => Promise<Config.Info>) =>
+            input.onInlineConfigUpdater?.(fn),
+          registerEditorContext: (fn) => input.onInlineEditorContext?.(fn),
+          onPromptHistory: (api) => input.onInlinePromptHistory?.(api),
+          onEditorContextLabel: (label) => input.onInlineEditorContextLabel?.(label),
+          onPromptInsert: (prompt: InlinePromptInput) =>
+            input.onPromptInsert?.(prompt),
+          onPromptClear: () => input.onPromptClear?.(),
+          onSessionDraft: (sessionID, prompt) => input.onInlineSessionDraft?.(sessionID, prompt),
+          onEditorContextPending: (pending) => {
+            editorContextPending = pending
+          },
+          onOverlayChange: (open: boolean) => footer?.setOverlay(open),
+          onGoalStatus: (goal?: string) => footer?.setGoal(goal),
+        } satisfies InlineSetup)
+      : undefined
 
-  const footer = new RunFooter(renderer, {
+  footer = new RunFooter(renderer, {
     directory: input.getDirectory,
     findFiles: input.findFiles,
     agents: input.agents,
     references: input.references,
+    skills: input.skills,
     agent: input.agent,
     modelLabel: input.model ? formatModelLabel(input.model, input.variant) : "Default model",
     model: input.model,
@@ -235,6 +347,7 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
     onVariantSelect: input.onVariantSelect,
     onInterrupt: input.onInterrupt,
     onQueuedPromptAction: input.onQueuedPromptAction,
+    editorContextPending: () => editorContextPending,
     onEditorOpen: async ({ value }) => {
       if (closed || renderer.isDestroyed) {
         return
@@ -253,11 +366,13 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
       } finally {
         detachIgnore()
         attachSigint()
+        if (!closed && !renderer.isDestroyed) renderTitle()
       }
     },
     subscribeThemeSignal: input.host.signals.sigusr2.subscribe,
     onSubagentSelect: input.onSubagentSelect,
     onSubagentInterrupt: input.onSubagentInterrupt,
+    inline,
   })
 
   refresh = () => {
@@ -332,7 +447,8 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
       footer.close()
       await footer.idle().catch(() => {})
       footer.destroy()
-      if (input.host.platform === "linux") setTerminalTitle(renderer, "")
+      programStatus.clear()
+      if (titleOwned) setTerminalTitle(renderer, "")
       await shutdown(renderer)
       if (!wroteExit) {
         input.host.stdout.write("\n")
@@ -340,12 +456,20 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
     }
   }
 
+  programStatus.update([])
   return {
     footer,
     refreshTheme() {
       footer.refreshTheme()
     },
     setTitle,
+    setTerminalTitleEnabled,
+    setProgramStatus(sessions) {
+      programStatus.update(sessions)
+    },
+    clearProgramStatus() {
+      programStatus.clear()
+    },
     onResize(fn) {
       let width = renderer.terminalWidth
       let height = renderer.terminalHeight
@@ -372,7 +496,7 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
       }
 
       footer.resetForReplay(true)
-      renderer.resetSplitFooterForReplay({ clearSavedLines: true })
+      renderer.resetSplitFooterForReplay({ clearSavedLines: false })
       if (footer.currentMiniSettings().splash === "show") renderer.writeToScrollback(
         entrySplash({
           version: input.host.version,

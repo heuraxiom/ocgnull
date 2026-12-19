@@ -46,9 +46,11 @@ import type {
   FooterPromptRoute,
   FooterQueuedPrompt,
   FooterState,
+  InlinePromptInput,
   FooterSubagentState,
   FooterView,
   FormCancel,
+  InlineSessionMatch,
   FormReply,
   MiniSettingChange,
   MiniSettings,
@@ -60,6 +62,7 @@ import type {
   RunPrompt,
   RunProvider,
   RunReference,
+  RunSkill,
   RunTuiConfig,
 } from "./types"
 import type { RunTheme } from "./theme"
@@ -85,6 +88,7 @@ type RunFooterViewProps = {
   findFiles: (query: string) => Promise<string[]>
   agents: () => RunAgent[]
   references: () => RunReference[]
+  skills?: () => RunSkill[]
   commands: () => RunCommand[] | undefined
   providers: () => RunProvider[] | undefined
   currentAgent: () => string
@@ -102,6 +106,7 @@ type RunFooterViewProps = {
   mono: boolean
   miniSettings: () => MiniSettings
   history?: () => RunPrompt[]
+  promptInsert?: () => { id: number; input: InlinePromptInput } | undefined
   clipboard?: Pick<ClipboardService, "read">
   onSubmit: (input: RunPrompt) => boolean | Promise<boolean>
   onPermissionReply: (input: PermissionReply) => void | Promise<void>
@@ -118,12 +123,21 @@ type RunFooterViewProps = {
   onAgentSelect: (agent: string) => void
   onModelSelect: (model: NonNullable<RunInput["model"]>) => void
   onVariantSelect: (variant: string | undefined) => void
+  onInlineCommand?: (name: string, args: string) => boolean | Promise<boolean>
+  onInlineOpen?: (name: string, props?: Record<string, unknown>) => boolean
+  onInlineResolveSession?: (query: string) => Promise<InlineSessionMatch | undefined>
+  onInlineOpenSession?: (sessionID: string) => void
   onRows: (rows: number) => void
   onLayout: (input: { route: FooterPromptRoute; subagentRows: number }) => void
   onStatus: (text: string) => void
   onMiniSettingChange: (change: MiniSettingChange) => void | Promise<void>
   onSubagentSelect?: (sessionID: string | undefined) => void
   onSubagentInterrupt?: (sessionID: string) => void
+  onComposer?: (composer: import("./footer.prompt").PromptState) => void
+  promptHistory?: () => { entries: () => RunPrompt[]; append: (prompt: RunPrompt) => void } | undefined
+  editorContextLabel?: () => string | undefined
+  editorContextPending?: () => boolean
+  inline?: boolean
 }
 
 export function RunFooterView(props: RunFooterViewProps) {
@@ -204,7 +218,17 @@ export function RunFooterView(props: RunFooterViewProps) {
   const clearShortcut = () => shortcut("prompt.clear")
   const busy = createMemo(() => props.state().phase === "running")
   const started = createMemo(() => (busy() ? performance.now() : undefined))
-  const statusWidth = createMemo(() => Math.max(1, width() - (busy() ? 2 : 0)))
+  const goalLabel = createMemo(() =>
+    props.state().goal && footerDetails() ? "◎ " + props.state().goal : "",
+  )
+  const statusWidth = createMemo(() =>
+    Math.max(
+      1,
+      width() -
+        (busy() ? 2 : 0) -
+        (goalLabel() ? stringWidth(goalLabel()) + 1 : 0),
+    ),
+  )
   const armed = createMemo(() => props.state().interrupt > 0)
   const exiting = createMemo(() => props.state().exit > 0)
   const usage = createMemo(() => props.state().usage)
@@ -242,14 +266,21 @@ export function RunFooterView(props: RunFooterViewProps) {
   })
   const block = createMemo(() => runTheme().block)
   const footerStatus = createMemo(() => {
+    const editorLabel = props.editorContextLabel?.()
     const current = model()?.model ?? props.state().model.trim()
     const variant = props.currentVariant()
     const details = [busy() ? "running" : "idle", `agent ${props.currentAgent()}`]
     if (current) details.push(variant ? `${current} ${variant}` : current)
     if (contextUsage()) details.push(contextUsage())
     if (cost()) details.push(cost())
+    const tpsValue = props.state().tps
+    if (props.miniSettings().tps && tpsValue !== undefined && Number.isFinite(tpsValue)) {
+      details.push(`${tpsValue.toFixed(1)} tok/s`)
+    }
     if (queuedPrompts().length > 0) details.push(`${queuedPrompts().length} pending`)
     if (activeTabs().length > 0) details.push(`${activeTabs().length} subagent${activeTabs().length === 1 ? "" : "s"}`)
+    if (props.state().goal) details.push(`◎ ${props.state().goal}`)
+    if (editorLabel) details.push(editorLabel)
     return details.join(props.mono ? " - " : " · ")
   })
   const permission = createMemo<Extract<FooterView, { type: "permission" }> | undefined>(() => {
@@ -369,12 +400,14 @@ export function RunFooterView(props: RunFooterViewProps) {
 
     openTab(next.sessionID)
   }
+  const promptHistory = () => props.promptHistory?.()
   const [promptRows, setPromptRows] = createSignal(1)
   const composer = createPromptState({
     directory: props.directory,
     findFiles: props.findFiles,
     agents: props.agents,
     references: props.references,
+    skills: () => props.skills?.() ?? [],
     commands: props.commands,
     state: props.state,
     view: promptView,
@@ -383,12 +416,15 @@ export function RunFooterView(props: RunFooterViewProps) {
     statusRows: () => (menu() ? 0 : statusRows()),
     theme,
     mono: () => props.mono,
-    imagePreview: props.tuiConfig.prompt?.image_preview,
+    inline: props.inline,
+    imagePreview: props.inline ? false : props.tuiConfig.prompt?.image_preview,
+    pasteMode: () => props.tuiConfig.prompt?.paste ?? "compact",
     clipboard: props.clipboard,
-    history: props.history,
+    history: () => promptHistory()?.entries() ?? props.history?.() ?? [],
     queuedPrompts: queue,
     onQueuedPromptSteer: (inboxID) => queuedPromptAction("steer", inboxID),
-    onSubmit: props.onSubmit,
+    onSubmit: (input) => props.onSubmit(input),
+    onHistoryAppend: (input) => promptHistory()?.append(input),
     onCycle: props.onCycle,
     onInterrupt: props.onInterrupt,
     onEditorOpen: props.onEditorOpen,
@@ -396,10 +432,29 @@ export function RunFooterView(props: RunFooterViewProps) {
     onExitRequest: props.onExitRequest,
     onExit: props.onExit,
     onSettings: openSettings,
+    onModel: openModel,
+    onAgent: openAgent,
+    onVariant: openVariant,
+    onInlineCommand: props.onInlineCommand,
+    editorContextPending: props.editorContextPending,
     onRows: setPromptRows,
     onStatus: props.onStatus,
   })
+  props.onComposer?.(composer)
+  let appliedPromptInsert = 0
+  createEffect(() => {
+    const next = props.promptInsert?.()
+    if (!next || next.id === appliedPromptInsert) return
+    appliedPromptInsert = next.id
+    composer.insertPreset(next.input)
+  })
   const shell = createMemo(() => prompt() && composer.shell())
+  const tps = createMemo(() => {
+    const value = props.state().tps
+    if (!props.miniSettings().tps || value === undefined || !Number.isFinite(value)) return
+    if (!footerDetails() || !prompt() || shell()) return
+    return `${value.toFixed(1)} tok/s`
+  })
   const rail = () => {
     if (theme().monochrome) return theme().border
     return shell() ? theme().formfieldFocusedText : agentColor()
@@ -485,7 +540,7 @@ export function RunFooterView(props: RunFooterViewProps) {
   const statuslineLayout = createMemo(() => {
     const info = modelStatus()
     return footerStatuslinePolicy({
-      width: width(),
+      width: Math.max(1, width() - (goalLabel() ? stringWidth(goalLabel()) + 1 : 0)),
       mono: props.mono,
       status: {
         text: statusText(),
@@ -503,6 +558,7 @@ export function RunFooterView(props: RunFooterViewProps) {
             }
           : undefined,
       cost: footerDetails() ? cost() : undefined,
+      tps: tps(),
       provider: info?.provider,
       menu: commandHint(),
       spinner: busy() ? (props.mono ? "*" : "\u25aa") : undefined,
@@ -811,6 +867,22 @@ export function RunFooterView(props: RunFooterViewProps) {
                             queued={queuedPrompts}
                             variants={props.variants}
                             variantCycle={variantCycle()}
+                            shortcutFor={(id) => {
+                              const value = shortcuts.all(id)
+                              return value ? monoShortcut(value, props.mono) : undefined
+                            }}
+                            resolveSession={props.onInlineResolveSession}
+                            onSession={(session) => {
+                              closePanel()
+                              props.onInlineOpenSession?.(session.id)
+                            }}
+                            onSetting={(setting) => {
+                              closePanel()
+                              if (props.onInlineOpen?.("settings", { setting: setting.title })) return
+                              if (props.inline && props.onInlineCommand)
+                                void Promise.resolve(props.onInlineCommand("settings", ""))
+                              else openSettings()
+                            }}
                             onClose={closePanel}
                             onAgent={openAgent}
                             onModel={openModel}
@@ -821,7 +893,12 @@ export function RunFooterView(props: RunFooterViewProps) {
                             onSubagent={openSubagentMenu}
                             onQueued={openQueuedMenu}
                             onVariant={openVariant}
-                            onSettings={openSettings}
+                            onSettings={() => {
+                              closePanel()
+                              if (props.inline && props.onInlineCommand)
+                                void Promise.resolve(props.onInlineCommand("settings", ""))
+                              else openSettings()
+                            }}
                             onVariantCycle={() => {
                               props.onCycle()
                               closePanel()
@@ -831,18 +908,32 @@ export function RunFooterView(props: RunFooterViewProps) {
                               closePanel()
                             }}
                             onCommand={(name) => {
-                              composer.submitText(`/${name}`)
                               closePanel()
+                              if (props.inline && props.onInlineCommand) {
+                                void Promise.resolve(props.onInlineCommand(name, "")).then((handled) => {
+                                  if (!handled) props.onStatus(`command unavailable: /${name}`)
+                                })
+                                return
+                              }
+                              composer.submitText(`/${name}`)
                             }}
                             onNew={() => {
-                              composer.submitText("/new")
                               closePanel()
+                              if (props.inline && props.onInlineCommand) {
+                                void Promise.resolve(props.onInlineCommand("session.new", ""))
+                                return
+                              }
+                              composer.submitText("/new")
                             }}
                             onClear={() => {
                               closePanel()
                               clearScreen()
                             }}
-                            onExit={props.onExit}
+                            onExit={() => {
+                              closePanel()
+                              if (props.inline && props.onExitRequest) props.onExitRequest()
+                              else props.onExit()
+                            }}
                             clearShortcut={shortcut("app.clear")}
                             mono={props.mono}
                           />
@@ -975,6 +1066,11 @@ export function RunFooterView(props: RunFooterViewProps) {
                     />
                   </box>
                 </Show>
+                <Show when={goalLabel()}>
+                  <text fg={theme().muted} wrapMode="none" flexShrink={0}>
+                    {goalLabel()}
+                  </text>
+                </Show>
                 <Show when={statusSections().length > 0}>
                   <text fg={statusColor()} wrapMode="word" width={statusWidth()} flexShrink={0} height={statusRows()}>
                     <For each={statusSections()}>
@@ -1019,7 +1115,7 @@ export function RunFooterView(props: RunFooterViewProps) {
             interrupt={() => subagentInterruptShortcut() || undefined}
             shellOutput={() => props.miniSettings().shell_output === "show"}
             mono={props.mono}
-            markdown={props.tuiConfig.session?.markdown}
+            markdown={props.miniSettings().markdown}
           />
         </box>
       </Show>

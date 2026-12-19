@@ -30,6 +30,7 @@ import {
   type Accessor,
   type ParentProps,
 } from "solid-js"
+import { untrack } from "solid-js"
 import { createStore, produce } from "solid-js/store"
 import { createSimpleContext } from "./helper"
 import { useConfig, useNewDesigns } from "../config"
@@ -139,12 +140,13 @@ subscribeThemes(setThemeSources)
 
 const themeContext = createSimpleContext({
   name: "Theme",
-  init: (props: { mode: "dark" | "light"; source: ThemeSource }): ThemeContextValue => {
+  init: (props: { mode: "dark" | "light"; source: ThemeSource; inline?: boolean }): ThemeContextValue => {
     const renderer = useRenderer()
     const configState = useConfig()
     const newDesigns = useNewDesigns()
     const config = configState.data
     const themes = props.source
+    const inline = props.inline === true
     const cache = useStorageOptional()?.store<{ colors?: TerminalColors }>("system-theme", { initial: {} })
 
     setStore(
@@ -157,12 +159,14 @@ const themeContext = createSimpleContext({
         draft.ready = false
       }),
     )
+    let committedTheme = store.active
 
     createEffect(
       on(
         () => config.theme?.name,
         (name) => {
           const theme = name || "ocgnull"
+          committedTheme = theme
           if (store.active === theme) return
           setStore("active", theme)
           if (theme === "system") refreshPalette()
@@ -173,11 +177,13 @@ const themeContext = createSimpleContext({
 
     createEffect(() => {
       const mode = config.theme?.mode
-      if (mode === "dark" || mode === "light") {
-        pin(mode, false)
-        return
-      }
-      if (mode === "system" && store.lock !== undefined) free(false)
+      untrack(() => {
+        if (mode === "dark" || mode === "light") {
+          pin(mode, false)
+          return
+        }
+        if (mode === "system" && store.lock !== undefined) free(false)
+      })
     })
 
     function syncCustomThemes() {
@@ -261,26 +267,62 @@ const themeContext = createSimpleContext({
       refreshPalette()
     }
 
+    const committed = { lock: store.lock as "dark" | "light" | undefined, mode: store.mode as "dark" | "light" }
+    let modeRequest = 0
+    let themeRequest = 0
     function pin(mode: "dark" | "light" = store.mode, persist = true) {
       setStore("lock", mode)
       apply(mode)
-      if (!persist) return
+      if (!persist || !configState.canUpdate) {
+        committed.lock = mode
+        committed.mode = mode
+        return
+      }
+      const request = ++modeRequest
       void configState
         .update((draft) => {
           draft.theme = { ...draft.theme, mode }
         })
-        .catch(() => {})
+        .then(() => {
+          committed.lock = mode
+          committed.mode = mode
+        })
+        .catch(() => {
+          if (request !== modeRequest) return
+          restoreCommitted()
+        })
+    }
+
+    function restoreCommitted() {
+      setStore("lock", committed.lock)
+      if (committed.lock === undefined) {
+        apply(appearance.current() ?? renderer.themeMode ?? props.mode)
+        return
+      }
+      if (committed.mode !== store.mode) apply(committed.mode)
     }
 
     function free(persist = true) {
       setStore("lock", undefined)
       apply(appearance.current() ?? renderer.themeMode ?? props.mode)
-      if (!persist) return
+      if (!persist || !configState.canUpdate) {
+        committed.lock = undefined
+        committed.mode = store.mode
+        return
+      }
+      const request = ++modeRequest
       void configState
         .update((draft) => {
           draft.theme = { ...draft.theme, mode: "system" }
         })
-        .catch(() => {})
+        .then(() => {
+          committed.lock = undefined
+          committed.mode = store.mode
+        })
+        .catch(() => {
+          if (request !== modeRequest) return
+          restoreCommitted()
+        })
     }
 
     const handleMode = (mode: "dark" | "light") => {
@@ -304,7 +346,7 @@ const themeContext = createSimpleContext({
     onCleanup(() => {
       disposed = true
       appearance.dispose()
-      restoreTerminalCanvas()
+      if (!inline) restoreTerminalCanvas()
       renderer.off(CliRenderEvents.THEME_MODE, handleMode)
       renderer.off(CliRenderEvents.PALETTE, handlePalette)
       unsubscribeRefresh?.()
@@ -339,7 +381,7 @@ const themeContext = createSimpleContext({
 
     const isMonochrome = createMemo(() => (available()[alias(store.active)] ?? available().ocgnull) === getOcgnullTheme())
     createEffect(() => {
-      if (!isMonochrome()) return
+      if (inline || !isMonochrome()) return
       const scheme = mode()
       const paint = (buffer: import("@opentui/core").OptimizedBuffer) => renderMonochrome(buffer, scheme, renderer)
       renderer.addPostProcessFn(paint)
@@ -347,6 +389,12 @@ const themeContext = createSimpleContext({
     })
     createEffect(() => {
       const t = tokens()
+      // Inline surfaces share the split footer with the direct transcript. The transcript owns the
+      // terminal canvas and background; a dialog host must never recolor scrollback with OSC 11.
+      if (inline) {
+        renderer.setSelectionColors(t.background.selection, t.text.selection)
+        return
+      }
       renderer.setBackgroundColor(t.background.base)
       if (!isMonochrome()) {
         restoreTerminalCanvas()
@@ -360,7 +408,9 @@ const themeContext = createSimpleContext({
         steadyBlockCursor: config.cursor.style === "block" && !config.cursor.blinking,
       })
     })
-    createEffect(() => renderer.setSelectionColors(tokens().background.selection, tokens().text.selection))
+    if (!inline) {
+      createEffect(() => renderer.setSelectionColors(tokens().background.selection, tokens().text.selection))
+    }
 
     const currentSyntax = createSyntaxStyleMemo(() => generateSyntax(tokens(), renderer.nativeScene))
     const service: Themes = {
@@ -389,11 +439,23 @@ const themeContext = createSimpleContext({
         const theme = alias(requested)
         setStore("active", theme)
         if (theme === "system") refreshPalette()
+        if (!configState.canUpdate) {
+          committedTheme = theme
+          return true
+        }
+        const request = ++themeRequest
         void configState
           .update((draft) => {
             draft.theme = { ...draft.theme, name: theme }
           })
-          .catch(() => {})
+          .then(() => {
+            committedTheme = theme
+          })
+          .catch(() => {
+            if (request !== themeRequest) return
+            setStore("active", committedTheme)
+            if (committedTheme === "system") refreshPalette()
+          })
         return true
       },
       afterPaint,

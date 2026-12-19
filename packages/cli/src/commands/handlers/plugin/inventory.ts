@@ -6,6 +6,21 @@ import { Npm } from "@opencode/util/npm"
 import { Config } from "../../../config"
 import { ServerConnection } from "../../../services/server-connection"
 
+/** Reads TUI plugin configuration, falling back to server-only inventory when the profile file is malformed. */
+export const readTuiConfig = Effect.fn("cli.plugin.tuiConfig")(function* () {
+  const config = yield* Config.Service
+  return yield* config.get().pipe(
+    Effect.catch((error) =>
+      Effect.sync(() => {
+        process.stderr.write(
+          `Warning: could not read TUI configuration: ${error instanceof Error ? error.message : String(error)}${EOL}`,
+        )
+        return undefined
+      }),
+    ),
+  )
+})
+
 export interface Item {
   readonly runtime: "Server" | "TUI"
   readonly target: string
@@ -42,11 +57,10 @@ export const inspect = Effect.fn("cli.plugin.inspect")(function* (selected?: str
     ]
   })
 
-  const config = yield* Config.Service
-  const info = yield* config.get()
+  const info = yield* readTuiConfig()
   const configured = [
     ...new Set(
-      (info.plugins ?? []).flatMap((entry) => {
+      (info?.plugins ?? []).flatMap((entry) => {
         const target = typeof entry === "string" ? entry : entry.package
         if (target.startsWith("-") || target === "*" || target.endsWith(".*") || target.startsWith("opencode.")) return []
         return [target]

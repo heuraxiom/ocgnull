@@ -74,6 +74,10 @@ async function renderSubagent(interrupt: "ctrl+i" | "none") {
             splash: "show",
             work_spinner: "block-soft-slide",
             mono: false,
+            scrollback: "windowed",
+            grouping: "auto",
+            markdown: "rendered",
+            tps: true,
           })}
           mono={false}
           onSubmit={() => true}

@@ -84,7 +84,10 @@ export async function resolveRunTuiConfig(
     .catch(() => defaultRunTuiConfig(platform))
 }
 
-export function resolveMiniSettings(config?: { mini?: Partial<MiniSettings> }): MiniSettings {
+export function resolveMiniSettings(config?: {
+  mini?: Partial<MiniSettings>
+  session?: { markdown?: "rendered" | "source"; tps?: boolean }
+}): MiniSettings {
   return {
     thinking: config?.mini?.thinking ?? "show",
     tools: config?.mini?.tools ?? "hide",
@@ -94,5 +97,9 @@ export function resolveMiniSettings(config?: { mini?: Partial<MiniSettings> }): 
     splash: config?.mini?.splash ?? "show",
     work_spinner: config?.mini?.work_spinner ?? "block-soft-slide",
     mono: config?.mini?.mono ?? false,
+    scrollback: config?.mini?.scrollback ?? "windowed",
+    grouping: config?.mini?.grouping ?? "auto",
+    markdown: config?.mini?.markdown ?? config?.session?.markdown ?? "rendered",
+    tps: config?.mini?.tps ?? config?.session?.tps ?? true,
   }
 }

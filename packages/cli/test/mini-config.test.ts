@@ -8,6 +8,7 @@ import { Config } from "../src/config"
 import { Server } from "../src/commands/commands"
 import type { MiniCommandInput } from "../src/mini"
 import { OPENCODE_VERSION } from "../src/version"
+import { tmpdir } from "./fixture/tmpdir"
 
 test("mini handler passes resolved CLI keybinds to the runtime", async () => {
   const root = await Bun.$`mktemp -d`.text().then((value) => value.trim())
@@ -40,6 +41,10 @@ test("mini handler passes resolved CLI keybinds to the runtime", async () => {
   try {
     await Effect.runPromise(
       handler({
+        directory: Option.none(),
+        auto: false,
+        yolo: false,
+        dangerouslySkipPermissions: false,
         continue: false,
         session: Option.none(),
         fork: false,
@@ -49,6 +54,7 @@ test("mini handler passes resolved CLI keybinds to the runtime", async () => {
         agent: Option.none(),
         prompt: Option.none(),
         demo: false,
+        fullscreen: false,
       }).pipe(
         Effect.provideService(Server, Option.some(server.url.toString())),
         Effect.provide(Config.layer),
@@ -66,4 +72,36 @@ test("mini handler passes resolved CLI keybinds to the runtime", async () => {
     mock.restore()
     await rm(root, { recursive: true, force: true })
   }
+})
+
+test("mini --fullscreen is rejected with a pointer to the fullscreen default command", async () => {
+  await using root = await tmpdir()
+  const handler = (await import("../src/commands/handlers/mini")).default
+  const error = await Effect.runPromise(
+    Effect.flip(
+      handler({
+        directory: Option.none(),
+        auto: false,
+        yolo: false,
+        dangerouslySkipPermissions: false,
+        continue: false,
+        session: Option.none(),
+        fork: false,
+        replay: true as never,
+        replayLimit: Option.none(),
+        model: Option.none(),
+        agent: Option.none(),
+        prompt: Option.none(),
+        demo: false,
+        fullscreen: true,
+      }).pipe(
+        Effect.provide(Config.layer),
+        Effect.provide(Global.layerWith({ config: root.path, state: root.path })),
+        Effect.provide(NodeFileSystem.layer),
+        Effect.scoped,
+      ),
+    ),
+  )
+  expect(error).toBeInstanceOf(Error)
+  expect((error as Error).message).toContain("--fullscreen is not available for `ocgnull mini`")
 })

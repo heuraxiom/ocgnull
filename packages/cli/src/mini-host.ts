@@ -4,7 +4,7 @@ import fs from "node:fs"
 import { readFile } from "node:fs/promises"
 import path from "node:path"
 import { ReadStream } from "node:tty"
-import { OPENCODE_VERSION } from "./version"
+import { OPENCODE_ARTIFACT, OPENCODE_CHANNEL, OPENCODE_HIGHLIGHTS, OPENCODE_VERSION } from "./version"
 
 export const INTERACTIVE_INPUT_ERROR = "ocgnull mini requires a controlling terminal for input"
 
@@ -129,7 +129,17 @@ export async function usingInteractiveStdin<T>(
 export function createMiniHost(input: {
   terminal: InteractiveStdin
   directory: string
-  paths: { home: string; state: string; log: string }
+  paths: {
+    home: string
+    state: string
+    log: string
+    config?: string
+    data?: string
+    cache?: string
+    tmp?: string
+  }
+  server?: MiniHost["server"]
+  auto?: boolean
 }): MiniHost {
   const paths = input.paths
   const diagnostics = {
@@ -155,7 +165,23 @@ export function createMiniHost(input: {
         return openEditor(options)
       },
     },
-    paths: { home: paths.home },
+    paths: {
+      home: paths.home,
+      state: paths.state,
+      log: paths.log,
+      ...(paths.config !== undefined ? { config: paths.config } : {}),
+      ...(paths.data !== undefined ? { data: paths.data } : {}),
+      ...(paths.cache !== undefined ? { cache: paths.cache } : {}),
+      ...(paths.tmp !== undefined ? { tmp: paths.tmp } : {}),
+    },
+    app: {
+      name: process.env.OCGNULL_CLIENT || OPENCODE_ARTIFACT,
+      version: OPENCODE_VERSION,
+      channel: process.env.OCGNULL_TUI_CHANNEL || OPENCODE_CHANNEL,
+      highlights: OPENCODE_HIGHLIGHTS,
+    },
+    server: input.server,
+    auto: input.auto,
     signals: {
       sigint: signal("SIGINT"),
       sigusr2: signal("SIGUSR2"),

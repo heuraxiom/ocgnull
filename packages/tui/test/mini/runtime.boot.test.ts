@@ -48,6 +48,10 @@ describe("run runtime boot", () => {
       splash: "show",
       work_spinner: "block-soft-slide",
       mono: false,
+      scrollback: "windowed",
+      grouping: "auto",
+      markdown: "rendered",
+      tps: true,
     })
     expect(
       resolveMiniSettings({
@@ -71,6 +75,10 @@ describe("run runtime boot", () => {
       splash: "hide",
       work_spinner: "block-low-comet",
       mono: true,
+      scrollback: "windowed",
+      grouping: "auto",
+      markdown: "rendered",
+      tps: true,
     })
   })
 

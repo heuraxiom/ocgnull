@@ -588,6 +588,7 @@ function KeyMethod(props: {
     <DialogPrompt
       title={props.method.label ?? `Connect ${props.integration.name}`}
       placeholder="API key"
+      mask
       onConfirm={(key) => {
         if (!key) return
         void client.api.integration.connect
@@ -880,6 +881,7 @@ function OAuthCode(props: {
     <DialogPrompt
       title={props.title}
       placeholder="Authorization code"
+      mask
       onConfirm={(code) => {
         if (!code) return
         void client.api.integration.oauth

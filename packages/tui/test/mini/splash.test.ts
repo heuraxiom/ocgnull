@@ -206,7 +206,7 @@ test.each(
     exitSplash({ ...input, title: "Review mini layout", session_id: sessionID, theme }),
     input.width,
   )
-  const command = `ocgnull mini -s ${sessionID}`
+  const command = `ocgnull -s ${sessionID}`
   const wide = input.width >= stringWidth("Continue " + command)
   const commandRows = wide ? [result.rows.at(-1)!.slice("Continue ".length)] : result.rows.slice(1)
   const reconstructed = commandRows

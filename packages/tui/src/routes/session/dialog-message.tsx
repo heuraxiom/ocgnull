@@ -10,7 +10,12 @@ import { DialogFork } from "./dialog-fork"
 import { usePromptRestore } from "../../prompt/restore"
 import { appendToSessionPrompt } from "../../component/prompt/draft-stash"
 
-export function DialogMessage(props: { messageID: string; sessionID: string }) {
+export function DialogMessage(props: {
+  messageID: string
+  sessionID: string
+  onJump?: (messageID: string) => void | Promise<void>
+  onRevert?: (input: { messageID: string; prompt?: import("../../prompt/history").PromptInfo }) => void | Promise<void>
+}) {
   const data = useData()
   const clipboard = useClipboard()
   const toast = useToast()
@@ -29,7 +34,10 @@ export function DialogMessage(props: { messageID: string; sessionID: string }) {
           title: "Jump to",
           value: "message.jump",
           description: "view message in session",
-          onSelect: (dialog) => dialog.clear(),
+          onSelect: (dialog) => {
+            dialog.clear()
+            if (props.onJump) void Promise.resolve(props.onJump(props.messageID)).catch(toast.error)
+          },
         },
         {
           title: "Revert",
@@ -41,6 +49,10 @@ export function DialogMessage(props: { messageID: string; sessionID: string }) {
             // The composer changes only once the revert is staged, so a failed revert leaves the draft alone.
             void (async () => {
               const restored = value?.type === "user" ? await restorePrompt(value) : undefined
+              if (props.onRevert) {
+                await props.onRevert({ messageID, prompt: restored })
+                return
+              }
               await client.api.session.revert.stage({ sessionID, messageID })
               if (restored) appendToSessionPrompt(sessionID, restored, renderer.widthMethod)
             })().catch((error) => toast.show({ message: errorMessage(error), variant: "error", duration: 5000 }))

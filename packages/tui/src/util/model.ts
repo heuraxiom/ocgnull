@@ -1,6 +1,17 @@
-export function parse(value: string) {
-  const [providerID, ...modelID] = value.split("/")
-  return { providerID, modelID: modelID.join("/") }
+import { Model } from "@opencode/schema/model"
+
+export function parse(value: string): { providerID: string; modelID: string; variant?: string } {
+  try {
+    const reference = Model.Ref.parse(value)
+    return {
+      providerID: reference.providerID,
+      modelID: reference.id,
+      ...(reference.variant === undefined ? {} : { variant: reference.variant }),
+    }
+  } catch {
+    const [providerID, ...modelID] = value.split("/")
+    return { providerID, modelID: modelID.join("/") }
+  }
 }
 
 export function formatRef(model: { providerID: string; id: string; variant?: string }) {

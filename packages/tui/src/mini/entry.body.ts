@@ -1,4 +1,4 @@
-import { toolEntryBody } from "./tool"
+import { toolCollapsedText, toolEntryBody } from "./tool"
 import { monoPrefix, monoToolText } from "./mono"
 import type { RunEntryBody, ScrollbackOptions, StreamCommit } from "./types"
 
@@ -207,7 +207,17 @@ export function entryBody(commit: StreamCommit, options?: ScrollbackOptions): Ru
     return userBody(raw, mono)
   }
 
+  if (commit.group) {
+    const marker = commit.group.expanded ? (mono ? "v" : "▾") : mono ? ">" : "▸"
+    const content = `${marker} ${commit.group.label}`
+    return mono && commit.kind === "tool" ? textBody(monoToolText(content, true)) : textBody(content)
+  }
+
   if (commit.kind === "tool") {
+    if (commit.collapsed) {
+      const content = toolCollapsedText(commit)
+      return mono ? textBody(monoToolText(content, true)) : textBody(content)
+    }
     const body = toolEntryBody(commit, raw, options) ?? RUN_ENTRY_NONE
     const result = mono ? monoBody(body) : body
     if (!mono || body.type !== "text" || result.type !== "text" || commit.phase === "progress") return result
@@ -223,7 +233,7 @@ export function entryBody(commit: StreamCommit, options?: ScrollbackOptions): Ru
       return commit.interrupted ? textBody("assistant interrupted") : RUN_ENTRY_NONE
     }
 
-    return markdownBody(raw)
+    return options?.markdown === "source" ? codeBody(raw, "markdown") : markdownBody(raw)
   }
 
   if (commit.kind === "reasoning") {

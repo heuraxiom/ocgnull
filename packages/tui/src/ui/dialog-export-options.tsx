@@ -22,7 +22,7 @@ export type DialogExportOptionsProps = {
   onCancel?: () => void
 }
 
-type Active = ExportFormat | "thinking" | "tools" | "sanitize" | "copy" | "export"
+type Active = ExportFormat | "location" | "thinking" | "tools" | "sanitize" | "copy" | "export"
 
 export function DialogExportOptions(props: DialogExportOptionsProps) {
   const newDesigns = useNewDesigns()
@@ -145,6 +145,7 @@ function LegacyDialogExportOptions(props: DialogExportOptionsProps) {
   const labelColor = (active: boolean) => (active ? theme.text.formfield.focused : theme.text.formfield.base)
   const [store, setStore] = createStore({
     format: "markdown" as ExportFormat,
+    location: "project" as ExportLocation,
     thinking: props.defaultThinking,
     tools: true,
     sanitize: false,
@@ -155,6 +156,7 @@ function LegacyDialogExportOptions(props: DialogExportOptionsProps) {
     props.onConfirm?.({
       action,
       format: store.format,
+      location: store.location,
       thinking: store.thinking,
       tools: store.tools,
       sanitize: store.sanitize,
@@ -165,6 +167,7 @@ function LegacyDialogExportOptions(props: DialogExportOptionsProps) {
       setStore("format", store.active)
       return
     }
+    if (store.active === "location") setStore("location", store.location === "project" ? "temp" : "project")
     if (store.active === "thinking") setStore("thinking", !store.thinking)
     if (store.active === "tools") setStore("tools", !store.tools)
     if (store.active === "sanitize") setStore("sanitize", !store.sanitize)
@@ -173,8 +176,10 @@ function LegacyDialogExportOptions(props: DialogExportOptionsProps) {
 
   const move = (offset: number) => {
     const options: Active[] =
-      store.format === "markdown" ? ["markdown", "json", "thinking", "tools"] : ["markdown", "json", "sanitize"]
-    const order: Active[] = [...options, "copy", "export"]
+      store.format === "markdown"
+        ? ["markdown", "json", "thinking", "tools"]
+        : ["markdown", "json", "sanitize"]
+    const order: Active[] = [...options, "copy", "export", "location"]
     setStore("active", order[(order.indexOf(store.active) + offset + order.length) % order.length])
   }
 
@@ -249,6 +254,39 @@ function LegacyDialogExportOptions(props: DialogExportOptionsProps) {
                 </box>
               )}
             </For>
+          </box>
+        </box>
+        <box flexDirection="row" gap={1}>
+          <text fg={theme.text.base}>Save to:</text>
+          <box
+            flexDirection="row"
+            gap={1}
+            paddingLeft={1}
+            paddingRight={1}
+            onMouseUp={() => {
+              setStore("active", "location")
+              setStore("location", "project")
+            }}
+          >
+            <text fg={markColor(store.active === "location", store.location === "project")}>
+              {store.location === "project" ? "◉" : "○"}
+            </text>
+            <text fg={labelColor(store.active === "location")}>Project</text>
+          </box>
+          <box
+            flexDirection="row"
+            gap={1}
+            paddingLeft={1}
+            paddingRight={1}
+            onMouseUp={() => {
+              setStore("active", "location")
+              setStore("location", "temp")
+            }}
+          >
+            <text fg={markColor(store.active === "location", store.location === "temp")}>
+              {store.location === "temp" ? "◉" : "○"}
+            </text>
+            <text fg={labelColor(store.active === "location")}>Temp</text>
           </box>
         </box>
         <Show when={store.format === "markdown"}>

@@ -271,7 +271,7 @@ export function parsePromptInfo(value: unknown): PromptInfo | undefined {
   }
 }
 
-const { use: useHistoryEntries, provider: PromptHistoryProvider } = createSimpleContext({
+const { use: useHistoryEntries, provider: PromptHistoryProvider, context: PromptHistoryContext } = createSimpleContext({
   name: "PromptHistory",
   init: () => {
     const paths = useTuiPaths()
@@ -322,7 +322,7 @@ const { use: useHistoryEntries, provider: PromptHistoryProvider } = createSimple
   },
 })
 
-export { PromptHistoryProvider }
+export { PromptHistoryContext, PromptHistoryProvider }
 
 export function usePromptHistory(currentDraft = emptyPrompt) {
   const history = useHistoryEntries()

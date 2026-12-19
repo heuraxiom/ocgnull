@@ -12,15 +12,14 @@ const ROOT = ""
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 
-// Mirrors pending session state into OSC 7501 records: one root summary plus one child record per
-// pending session. Terminals drop working and blocked records when the process exits.
-export function createProgramStatus(input: {
-  renderer: { setProgramStatus(status: ProgramStatus): boolean }
-  sessions: () => PendingSession[]
-}) {
+type ProgramStatusRenderer = { setProgramStatus(status: ProgramStatus): boolean }
+
+// Imperative form shared by reactive screens and the direct mini runtime.
+export function createProgramStatusController(input: { renderer: ProgramStatusRenderer; isClosed?: () => boolean }) {
   const sent = new Map<string, string>()
 
   const send = (key: string, status: ProgramStatus) => {
+    if (input.isClosed?.()) return
     if (!input.renderer.setProgramStatus(status)) return
     if (status.state === "clear") {
       sent.delete(key)
@@ -29,17 +28,30 @@ export function createProgramStatus(input: {
     sent.set(key, JSON.stringify(status))
   }
 
-  createEffect(() => {
-    const reports = programStatusReports(input.sessions())
+  const update = (sessions: PendingSession[]) => {
+    const reports = programStatusReports(sessions)
     Array.from(sent.keys())
       .filter((key) => key !== ROOT && !reports.has(key))
       .forEach((key) => send(key, { state: "clear", id: key }))
     reports.forEach((status, key) => {
       if (sent.get(key) !== JSON.stringify(status)) send(key, status)
     })
-  })
+  }
 
-  onCleanup(() => send(ROOT, { state: "clear" }))
+  const clear = () => {
+    if (input.isClosed?.() || !input.renderer.setProgramStatus({ state: "clear" })) return
+    sent.clear()
+  }
+
+  return { update, clear }
+}
+
+// Mirrors pending session state into OSC 7501 records: one root summary plus one child record per
+// pending session. Terminals drop working and blocked records when the process exits.
+export function createProgramStatus(input: { renderer: ProgramStatusRenderer; sessions: () => PendingSession[] }) {
+  const controller = createProgramStatusController(input)
+  createEffect(() => controller.update(input.sessions()))
+  onCleanup(() => controller.clear())
 }
 
 export function programStatusReports(sessions: PendingSession[]) {

@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, onCleanup, untrack, type Accessor } from "solid-js"
-import type { PromptAttachment } from "@opencode/client/promise"
+import { isConflictError, type PromptAttachment } from "@opencode/client/promise"
 import { SessionMessage } from "@opencode/schema/session-message"
 import type { ComposerDelivery, ComposerSession } from "@/composer/adapter"
 import type { ComposerStateTarget } from "@/composer/submission-state"
@@ -226,7 +226,12 @@ export function createSessionQueue(input: {
     if (operation.type === "remove")
       return server.api.session.inbox.cancel({ sessionID: input.sessionID, inboxID: operation.id }).then(
         () => dispatch({ type: "mutation.succeeded", attempt }),
-        () => dispatch({ type: "mutation.failed", attempt, hidden: [] }),
+        (error) =>
+          dispatch(
+            isConflictError(error)
+              ? { type: "mutation.succeeded", attempt }
+              : { type: "mutation.failed", attempt, hidden: [] },
+          ),
       )
 
     if (operation.type === "undo") {
@@ -308,8 +313,11 @@ export function createSessionQueue(input: {
     await data.session.prompt(admission)
     void background?.move()
     dispatch({ type: "mutation.admitted", attempt: operation.attempt })
-    // Cancelling is a no-op once the original is gone, so one retry is safe.
-    const cancel = () => server.api.session.inbox.cancel({ sessionID: input.sessionID, inboxID: operation.original })
+    // Cancelling a gone original is already complete: conflicts mean another client removed it.
+    const cancel = () =>
+      server.api.session.inbox.cancel({ sessionID: input.sessionID, inboxID: operation.original }).catch((error) => {
+        if (!isConflictError(error)) throw error
+      })
     await cancel().catch(cancel)
   }
 
@@ -412,10 +420,24 @@ export function createSessionQueue(input: {
     // show out of order.
     const replaced = current.slice(changed)
 
+    let cancelFailure: unknown
+
     for (const item of replace ? replaced.reverse() : replaced) {
-      await server.api.session.inbox.cancel({ sessionID: input.sessionID, inboxID: item.id })
-      progress.hidden.push(item.id)
+      try {
+        await server.api.session.inbox.cancel({ sessionID: input.sessionID, inboxID: item.id })
+        progress.hidden.push(item.id)
+      } catch (error) {
+        if (isConflictError(error)) {
+          // Another client already cancelled this original; keep cancelling the remaining originals.
+          progress.hidden.push(item.id)
+          continue
+        }
+
+        cancelFailure ??= error
+      }
     }
+
+    if (cancelFailure !== undefined) throw cancelFailure
   }
 
   createEffect(() => {

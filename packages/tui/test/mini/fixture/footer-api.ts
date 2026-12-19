@@ -10,6 +10,9 @@ export function createFooterApiFixture(input: { events?: FooterEvent[]; commits?
   const events = input.events ?? []
   const commits = input.commits ?? []
   const calls: Array<{ type: "event"; value: FooterEvent } | { type: "commit"; value: StreamCommit }> = []
+  const replaced: Array<{ prompt: RunPrompt; cursor?: number }> = []
+  let prompt: RunPrompt | undefined
+  let promptCursor: number | undefined
   let closed = false
 
   const api: FooterApi = {
@@ -38,6 +41,13 @@ export function createFooterApiFixture(input: { events?: FooterEvent[]; commits?
       calls.push({ type: "commit", value: next })
     },
     idle: () => Promise.resolve(),
+    getPrompt: () => prompt,
+    getPromptCursor: () => promptCursor,
+    replacePrompt(next, cursor) {
+      prompt = next
+      promptCursor = cursor
+      replaced.push({ prompt: next, cursor })
+    },
     close() {
       if (closed) return
       closed = true
@@ -55,7 +65,14 @@ export function createFooterApiFixture(input: { events?: FooterEvent[]; commits?
     events,
     commits,
     calls,
+    replaced,
     promptReady,
+    prompt: () => prompt,
+    promptCursor: () => promptCursor,
+    setPrompt(next: RunPrompt | undefined, cursor?: number) {
+      prompt = next
+      promptCursor = cursor
+    },
     submit(text: string | RunPrompt, mode?: RunPrompt["mode"], delivery?: RunPrompt["delivery"]) {
       if (prompts.size === 0) return false
       const prompt: RunPrompt =

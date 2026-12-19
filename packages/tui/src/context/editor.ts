@@ -109,7 +109,7 @@ export type EditorIntegration = Readonly<{
   selection?(directory: string): Promise<unknown>
 }>
 
-export const { use: useEditorContext, provider: EditorContextProvider } = createSimpleContext({
+export const { use: useEditorContext, provider: EditorContextProvider, context: EditorContextContext } = createSimpleContext({
   name: "EditorContext",
   init: (props: { integration?: EditorIntegration; WebSocketImpl?: typeof WebSocket }) => {
     const paths = useTuiPaths()
@@ -330,8 +330,9 @@ export const { use: useEditorContext, provider: EditorContextProvider } = create
       preserveSelectionFromNewSession() {
         preserveSelectionOnReconnect = true
       },
-      markSelectionSent() {
+      markSelectionSent(key?: string) {
         if (!store.selection) return
+        if (key !== undefined && editorSelectionKey(store.selection) !== key) return
         setStore("selectionSent", true)
       },
       labelState(): EditorLabelState {
@@ -399,4 +400,49 @@ function parseMessage(value: unknown) {
   } catch {
     return
   }
+}
+
+
+export function hasEditorRangeSelection(selection: EditorSelection["ranges"][number]) {
+  return (
+    selection.selection.start.line !== selection.selection.end.line ||
+    selection.selection.start.character !== selection.selection.end.character
+  )
+}
+
+export function getEditorRangeLabel(selection: EditorSelection["ranges"][number]) {
+  if (!hasEditorRangeSelection(selection)) return
+  if (selection.selection.start.line === selection.selection.end.line) return "#" + selection.selection.start.line
+  return "#" + selection.selection.start.line + "-" + selection.selection.end.line
+}
+
+export function formatEditorContext(selection: EditorSelection) {
+  const selected = selection.ranges.filter(hasEditorRangeSelection)
+  if (selected.length === 0)
+    return (
+      '<system-update>Note: The user opened the file "' +
+      selection.filePath +
+      '". This may or may not be relevant to the current task.</system-update>\n'
+    )
+  const ranges = selected.map((range, index) => {
+    const prefix = selected.length > 1 ? "Selection " + (index + 1) + ": " : ""
+    return (
+      'Note: The user selected ' +
+      prefix +
+      String(getEditorRangeLabel(range)) +
+      ' from "' +
+      selection.filePath +
+      '". \x60\x60\x60' +
+      range.text +
+      '\x60\x60\x60\n\n'
+    )
+  })
+  return "<system-update>" + ranges.join("\n") + " This may or may not be relevant to the current task.</system-update>\n"
+}
+
+export function editorContextFileLabel(selection: EditorSelection) {
+  const first = selection.ranges.find(hasEditorRangeSelection) ?? selection.ranges[0]
+  const range = first ? getEditorRangeLabel(first) : undefined
+  const extra = selection.ranges.length > 1 ? " +" + (selection.ranges.length - 1) : ""
+  return selection.filePath + (range ? " " + range : "") + extra
 }

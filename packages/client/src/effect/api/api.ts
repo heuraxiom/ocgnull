@@ -57,11 +57,9 @@ export type ServerInfoOutput = {
   readonly hostname?: string | undefined
   readonly urls: ReadonlyArray<string>
   readonly paths: { readonly tmp: string }
-  readonly privacy?: {
-    readonly strictEgress: boolean
-    readonly allowedHostCount: number
-    readonly ambientAuth: boolean
-  } | undefined
+  readonly privacy?:
+    | { readonly strictEgress: boolean; readonly allowedHostCount: number; readonly ambientAuth: boolean }
+    | undefined
   readonly capabilities?: { readonly persistentPty?: boolean | undefined } | undefined
 }
 export type ServerInfoOperation<E = never> = () => Effect.Effect<ServerInfoOutput, E>

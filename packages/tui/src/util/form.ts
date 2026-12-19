@@ -17,20 +17,20 @@ export function formLabel(field: FormField) {
 }
 
 export function formInitialValues(fields: ReadonlyArray<FormField>) {
-  return {
-    answers: Object.fromEntries(
-      fields.flatMap((field) =>
-        isFormAnswerField(field) && field.default !== undefined ? [[field.key, field.default]] : [],
-      ),
-    ) as Record<string, FormValue | undefined>,
-    custom: Object.fromEntries(
-      fields.flatMap((field) => {
-        if (field.type !== "string" || !field.options || !field.custom || typeof field.default !== "string") return []
-        if (field.options.some((option) => option.value === field.default)) return []
-        return [[field.key, field.default]]
-      }),
-    ) as Record<string, string>,
+  const answers: Record<string, FormValue | undefined> = Object.create(null)
+  const custom: Record<string, string> = Object.create(null)
+  for (const field of fields) {
+    if (isFormAnswerField(field) && field.default !== undefined) answers[field.key] = field.default
+    if (
+      field.type === "string" &&
+      field.options &&
+      field.custom &&
+      typeof field.default === "string" &&
+      !field.options.some((option) => option.value === field.default)
+    )
+      custom[field.key] = field.default
   }
+  return { answers, custom }
 }
 
 export function formTextual(field: FormField | undefined) {

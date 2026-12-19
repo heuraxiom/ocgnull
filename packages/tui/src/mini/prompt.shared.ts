@@ -9,7 +9,8 @@
 // restores the draft.
 export { mentionTriggerIndex, slashTriggerIndex } from "../prompt/display"
 import { measureEditText, type WidthMethod } from "@opentui/core"
-import type { RunPrompt } from "./types"
+import { expandTrackedPastedText } from "../prompt/part"
+import type { RunPrompt, RunPromptPart } from "./types"
 
 const HISTORY_LIMIT = 200
 
@@ -30,8 +31,40 @@ export function promptCopy(prompt: RunPrompt): RunPrompt {
   return {
     text: prompt.text,
     parts: structuredClone(prompt.parts),
+    ...(prompt.pasted?.length ? { pasted: structuredClone(prompt.pasted) } : {}),
     ...(prompt.mode ? { mode: prompt.mode } : {}),
     ...(prompt.command ? { command: prompt.command } : {}),
+  }
+}
+
+/** Expands compact paste placeholders for submission/editor use, shifting mention ranges. */
+export function expandPromptPaste(prompt: RunPrompt, widthMethod: WidthMethod): RunPrompt {
+  if (!prompt.pasted?.length) return prompt
+  const ranges = prompt.pasted.map((part) => ({ ...part.source, text: part.text }))
+  const shift = (start: number, end: number) => {
+    const offset = ranges
+      .filter((range) => range.end <= start)
+      .reduce((total, range) => total + measureEditText(range.text, { widthMethod }) - (range.end - range.start), 0)
+    return { start: start + offset, end: end + offset }
+  }
+  const parts = prompt.parts.map((part): RunPromptPart => {
+    if (part.type === "file" && part.source?.text) {
+      const next = shift(part.source.text.start, part.source.text.end)
+      return {
+        ...part,
+        source: { ...part.source, text: { ...part.source.text, ...next } },
+      }
+    }
+    if (part.type !== "file" && part.source) {
+      return { ...part, source: { ...part.source, ...shift(part.source.start, part.source.end) } }
+    }
+    return part
+  })
+  const { pasted: _, ...rest } = prompt
+  return {
+    ...rest,
+    text: expandTrackedPastedText(prompt.text, ranges, widthMethod),
+    parts,
   }
 }
 
@@ -45,6 +78,10 @@ export function promptAppend(prompt: RunPrompt, following: RunPrompt, widthMetho
     end: range.end + offset,
   })
   const command = prompt.text ? prompt.command : following.command
+  const pasted = [
+    ...(prompt.pasted ?? []),
+    ...(following.pasted ?? []).map((part) => ({ ...part, source: shift(part.source) })),
+  ]
   return {
     text: text + following.text,
     parts: [
@@ -55,6 +92,7 @@ export function promptAppend(prompt: RunPrompt, following: RunPrompt, widthMetho
         return { ...part, source: shift(part.source) }
       }),
     ],
+    ...(pasted.length ? { pasted } : {}),
     ...(command ? { command } : {}),
   }
 }
@@ -64,6 +102,7 @@ export function promptSame(a: RunPrompt, b: RunPrompt): boolean {
     a.mode === b.mode &&
     a.text === b.text &&
     JSON.stringify(a.parts) === JSON.stringify(b.parts) &&
+    JSON.stringify(a.pasted ?? []) === JSON.stringify(b.pasted ?? []) &&
     JSON.stringify(a.command) === JSON.stringify(b.command)
   )
 }
@@ -79,8 +118,32 @@ export function isNewCommand(input: string): boolean {
   return input.trim().toLowerCase() === "/new"
 }
 
+export function isClearCommand(input: string): boolean {
+  return input.trim().toLowerCase() === "/clear"
+}
+
 export function isCompactCommand(input: string): boolean {
   return input.trim().toLowerCase() === "/compact"
+}
+
+export type LocalSlashAction = "settings" | "model" | "agent" | "variant"
+
+const LOCAL_SLASH_ACTIONS = new Map<string, LocalSlashAction>([
+  ["settings", "settings"],
+  ["model", "model"],
+  ["models", "model"],
+  ["agent", "agent"],
+  ["agents", "agent"],
+  ["variant", "variant"],
+  ["variants", "variant"],
+  ["thinking", "variant"],
+  ["effort", "variant"],
+])
+
+export function localSlashAction(input: string): LocalSlashAction | undefined {
+  const text = input.trim().toLowerCase()
+  if (!text.startsWith("/")) return
+  return LOCAL_SLASH_ACTIONS.get(text.slice(1))
 }
 
 export function createPromptHistory(items?: RunPrompt[]): PromptHistoryState {

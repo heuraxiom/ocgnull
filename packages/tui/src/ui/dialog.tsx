@@ -10,10 +10,12 @@ import {
   onCleanup,
   Show,
   useContext,
+  type Accessor,
   type JSX,
   type ParentProps,
 } from "solid-js"
 import { Keymap } from "../context/keymap"
+import { InteractivityProvider } from "../context/interactivity"
 import { ThemeContextProvider, useTheme } from "../context/theme"
 import { BoxRenderable, InputRenderable, MouseButton, Renderable, RGBA, TextAttributes } from "@opentui/core"
 import { createStore } from "solid-js/store"
@@ -22,13 +24,14 @@ import { useClipboard } from "../context/clipboard"
 import { useConfig, useNewDesigns } from "../config"
 import { copy, copyOnSelectRelease } from "../util/selection"
 
-export type DialogSize = "medium" | "large" | "xlarge"
+export type DialogSize = "medium" | "large" | "xlarge" | "full"
 
 export const DIALOG_INSET = 3
 // List rows reserve a 1-cell gutter for the ▌ bar / ● marker.
 export const DIALOG_LIST_INSET = DIALOG_INSET + 1
 
 export function dialogWidth(size: DialogSize) {
+  if (size === "full") return 116
   if (size === "xlarge") return 116
   if (size === "large") return 88
   return 60
@@ -53,8 +56,9 @@ export function Dialog(
   // its own bottom padding, which the usual gap already cuts on short terminals; only the rows above it have to fit.
   // A tightly spaced dialog has no padding rows, so nothing is left over.
   const trailing = () => (dialog.tight ? 0 : 1)
+  const full = () => props.size === "full"
   const topGap = () => {
-    if (props.centered) return 0
+    if (full() || props.centered) return 0
     if (!props.fit) return dimensions().height / 4
     return Math.max(0, Math.min(dimensions().height / 4, dimensions().height - (contentHeight() - trailing())))
   }
@@ -108,10 +112,11 @@ export function Dialog(
             dismiss = false
             e.stopPropagation()
           }}
-          width={dialogWidth(props.size ?? "medium")}
-          maxWidth={dimensions().width - 2}
+          width={full() ? dimensions().width : dialogWidth(props.size ?? "medium")}
+          maxWidth={full() ? dimensions().width : dimensions().width - 2}
+          height={full() ? dimensions().height : undefined}
           backgroundColor={theme.background.base}
-          paddingTop={dialog.tight ? 0 : 1}
+          paddingTop={full() ? 0 : dialog.tight ? 0 : 1}
         >
           {props.children}
         </box>
@@ -405,7 +410,7 @@ function DialogFooterItem(props: { action: DialogFooterAction; variant: "primary
   )
 }
 
-function init() {
+function init(suspended: Accessor<boolean> = () => false) {
   const [store, setStore] = createStore({
     stack: [] as {
       element: () => JSX.Element
@@ -448,7 +453,7 @@ function init() {
 
   Keymap.createLayer(() => ({
     mode: "modal",
-    enabled: store.stack.length > 0,
+    enabled: store.stack.length > 0 && !suspended(),
     commands: [
       {
         bind: "escape",
@@ -537,7 +542,7 @@ function init() {
     get key() {
       return store.stack.at(-1)?.key
     },
-    setSize(size: "medium" | "large" | "xlarge") {
+    setSize(size: DialogSize) {
       setStore("size", size)
     },
     setCentered(centered: boolean) {
@@ -562,8 +567,9 @@ export type DialogContext = ReturnType<typeof init>
 
 const ctx = createContext<DialogContext>()
 
-export function DialogProvider(props: ParentProps) {
-  const value = init()
+export function DialogProvider(props: ParentProps & { suspended?: Accessor<boolean> }) {
+  const suspended = () => props.suspended?.() === true
+  const value = init(suspended)
   const renderer = useRenderer()
   const toast = useToast()
   const clipboard = useClipboard()
@@ -575,6 +581,7 @@ export function DialogProvider(props: ParentProps) {
     <ctx.Provider value={value}>
       {props.children}
       <box
+        visible={!suspended()}
         position="absolute"
         zIndex={3000}
         onMouseDown={(evt: { button: number; preventDefault(): void; stopPropagation(): void }) => {
@@ -589,20 +596,22 @@ export function DialogProvider(props: ParentProps) {
           copyOnSelectEnabled() ? (event) => copyOnSelectRelease(event, renderer, toast, clipboard) : undefined
         }
       >
-        <Show when={value.stack.length}>
-          <Dialog
-            onClose={() => value.clear()}
-            size={value.size}
-            centered={value.centered}
-            fit={value.fit}
-          >
-            {/* Render each entry once: inserting the element function directly would re-run it, remounting
-                the dialog with fresh state, whenever a signal it reads at its root (e.g. a top-level <Show>) changes. */}
-            <Show when={value.stack.at(-1)} keyed>
-              {(item) => item.element()}
-            </Show>
-          </Dialog>
-        </Show>
+        <InteractivityProvider enabled={!suspended()}>
+          <Show when={value.stack.length}>
+            <Dialog
+              onClose={() => value.clear()}
+              size={value.size}
+              centered={value.centered}
+              fit={value.fit}
+            >
+              {/* Render each entry once: inserting the element function directly would re-run it, remounting
+                  the dialog with fresh state, whenever a signal it reads at its root (e.g. a top-level <Show>) changes. */}
+              <Show when={value.stack.at(-1)} keyed>
+                {(item) => item.element()}
+              </Show>
+            </Dialog>
+          </Show>
+        </InteractivityProvider>
       </box>
     </ctx.Provider>
   )

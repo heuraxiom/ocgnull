@@ -54,7 +54,11 @@ const TAB_PREFETCH_DELAY = 300
 const VIEW_RETRY_DELAY = 250
 const VIEW_RETRY_MAX_DELAY = 5_000
 
-export const { use: useSessionTabs, provider: SessionTabsProvider } = createSimpleContext({
+export const {
+  use: useSessionTabs,
+  provider: SessionTabsProvider,
+  context: SessionTabsContext,
+} = createSimpleContext({
   name: "SessionTabs",
   init: () => {
     const route = useRoute()

@@ -136,7 +136,7 @@ type ChildState = {
 
 export type SubagentTrackerInput = {
   sessionID: string
-  thinking: boolean
+  thinking: boolean | (() => boolean)
   directory?: string
   signal: AbortSignal
   emit: () => void
@@ -211,6 +211,7 @@ function tab(child: ChildState): FooterSubagentTab {
 }
 
 export function createSubagentTracker(input: SubagentTrackerInput): SubagentTracker {
+  const showThinking = () => (typeof input.thinking === "function" ? input.thinking() : input.thinking)
   const children = new Map<string, ChildState>()
   // Live subagent tool calls in the parent, so tool.success metadata
   // can be joined with the call's input metadata.
@@ -283,7 +284,14 @@ export function createSubagentTracker(input: SubagentTrackerInput): SubagentTrac
     const index = child.frames.findIndex((item) => item.key === key)
     if (index === -1) {
       child.frames.push({ key, commit })
-      if (child.frames.length > CHILD_FRAME_LIMIT) child.frames.splice(0, child.frames.length - CHILD_FRAME_LIMIT)
+      // Hidden reasoning gets its own allowance so it cannot evict visible child output; both stay ordered.
+      const hidden = commit.kind === "reasoning"
+      let count = 0
+      for (const item of child.frames) if ((item.commit.kind === "reasoning") === hidden) count += 1
+      if (count > CHILD_FRAME_LIMIT) {
+        const remove = child.frames.findIndex((item) => (item.commit.kind === "reasoning") === hidden)
+        if (remove !== -1) child.frames.splice(remove, 1)
+      }
       return
     }
     child.frames[index] = { key, commit }
@@ -383,8 +391,7 @@ export function createSubagentTracker(input: SubagentTrackerInput): SubagentTrac
         if (item.type === "reasoning") {
           const fragment = fragmentRef(message.id, "reasoning", reasoningOrdinal++)
           const update = child.fragments.project(fragment, item.text, true)
-          if (input.thinking)
-            setFrame(child, update.key, {
+          setFrame(child, update.key, {
               kind: "reasoning",
               source: "reasoning",
               text: `Thinking: ${item.text}`,
@@ -738,16 +745,15 @@ export function createSubagentTracker(input: SubagentTrackerInput): SubagentTrac
         event.data.delta,
       )
       if (!update) return
-      if (!input.thinking) return
       setFrame(child, update.key, {
         kind: "reasoning",
         source: "reasoning",
-        text: `Thinking: ${update.text}`,
+        text: "Thinking: " + update.text,
         phase: "progress",
         messageID: event.data.assistantMessageID,
         partID: update.partID,
       })
-      notifyDetail(child)
+      if (showThinking()) notifyDetail(child)
       return
     }
     if (event.type === "session.reasoning.ended") {
@@ -755,16 +761,15 @@ export function createSubagentTracker(input: SubagentTrackerInput): SubagentTrac
         fragmentRef(event.data.assistantMessageID, "reasoning", event.data.ordinal),
         event.data.text,
       )
-      if (!input.thinking) return
       setFrame(child, update.key, {
         kind: "reasoning",
         source: "reasoning",
-        text: `Thinking: ${event.data.text}`,
+        text: "Thinking: " + event.data.text,
         phase: "progress",
         messageID: event.data.assistantMessageID,
         partID: update.partID,
       })
-      notifyDetail(child)
+      if (showThinking()) notifyDetail(child)
       return
     }
     if (event.type === "session.tool.input.started") {
@@ -1117,7 +1122,15 @@ export function createSubagentTracker(input: SubagentTrackerInput): SubagentTrac
         .map(tab)
       const child = selected ? children.get(selected) : undefined
       const details: Record<string, FooterSubagentDetail> =
-        child && !child.detailStale ? { [child.sessionID]: { commits: child.frames.map((item) => item.commit) } } : {}
+        child && !child.detailStale
+          ? {
+              [child.sessionID]: {
+                commits: child.frames
+                  .map((item) => item.commit)
+                  .filter((commit) => showThinking() || commit.kind !== "reasoning"),
+              },
+            }
+          : {}
       return {
         tabs,
         details,

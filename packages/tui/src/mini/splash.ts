@@ -67,7 +67,7 @@ function buildExit(input: SplashWriterInput, ctx: ScrollbackRenderContext): Scro
   const meta = splashMeta(input)
   const session = "Session  "
   const label = "Continue "
-  const command = `ocgnull mini -s ${meta.session_id}`
+  const command = `ocgnull -s ${meta.session_id}`
   const wide = stringWidth(label + command) <= width
   const showSession = wide && input.showSession !== false
   const commandHeight = wide ? 1 : Math.ceil(stringWidth(command) / width)

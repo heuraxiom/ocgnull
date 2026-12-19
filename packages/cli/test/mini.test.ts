@@ -128,7 +128,7 @@ describe.concurrent("mini command", () => {
     const result = await renderHelp(["--help"])
 
     expect(result.exitCode).toBe(0)
-    expect(result.stdout).toMatch(/^  mini[ \t]+Start the minimal interactive interface\r?$/m)
+    expect(result.stdout).toMatch(/^  mini[ \t]+Start the inline TUI \(alias for the default mode; use `ocgnull --fullscreen` for fullscreen\)\r?$/m)
     expect(result.stdout).toMatch(/^  run[ \t]+Run ocgnull with a message\r?$/m)
   })
 

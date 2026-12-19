@@ -52,7 +52,7 @@ const FULL_INSET = 2
 const FULL_LAYOUT_MIN_WIDTH = FILE_TREE_MIN_WIDTH + FULL_INSET * 2 + Math.floor(SESSION_PANEL_SPLIT_MIN_WIDTH / 2)
 const FILE_HEADER_HEIGHT = 2
 const VCS_DIFF_CONTEXT_LINES = 12
-type DiffMode = DiffSource
+export type DiffMode = DiffSource
 type DiffView = "split" | "unified"
 type SelectedHunk = { readonly fileIndex: number; readonly hunkIndex: number; readonly scrollTop: number }
 type FileMenuState = { readonly fileIndex: number; readonly x: number; readonly y: number }
@@ -65,7 +65,7 @@ export type DiffFile = {
   readonly status: "added" | "deleted" | "modified"
 }
 
-const normalizeDiffs = (diffs: readonly FileDiffInfo[]): DiffFile[] =>
+export const normalizeDiffs = (diffs: readonly FileDiffInfo[]): DiffFile[] =>
   diffs.map((item) => ({
     file: item.file,
     patch: item.patch,
@@ -78,16 +78,16 @@ function storedView(value: unknown): DiffView | undefined {
   if (value === "split" || value === "unified") return value
 }
 
-const DIFF_SOURCES = {
+export const DIFF_SOURCES = {
   branch: { label: "All", description: "Branch + local changes" },
   committed: { label: "Committed", description: "Branch commits only" },
   working: { label: "Uncommitted", description: "Local changes only" },
   turn: { label: "Last turn", description: "Latest session turn" },
 } satisfies Record<DiffMode, { label: string; description: string }>
 
-const VCS_SOURCES = ["branch", "committed", "working"] as const
+export const VCS_SOURCES = ["branch", "committed", "working"] as const
 
-const needsBase = (mode: DiffMode) => mode === "branch" || mode === "committed"
+export const needsBase = (mode: DiffMode) => mode === "branch" || mode === "committed"
 
 function DiffViewer(props: {
   context: Plugin.Context
@@ -257,7 +257,7 @@ function DiffRoute(props: {
   )
 }
 
-function DiffBaseDialog(props: {
+export function DiffBaseDialog(props: {
   context: Plugin.Context
   location: LocationRef
   current?: string
@@ -315,6 +315,7 @@ export function DiffViewerContent(props: {
   sourceBase?: Pick<Vcs.Base, "name" | "ref"> | null
   unavailable?: boolean
   loadImage?: (file: string, signal: AbortSignal) => Promise<Uint8Array>
+  disableImages?: boolean
   preferences?: DiffPreferences
   panel?: PanelInput
   onPreferencesChange?: (value: DiffPreferences) => void
@@ -1076,17 +1077,37 @@ export function DiffViewerContent(props: {
                                   </box>
                                 }
                               >
+                                <Match when={image() && props.disableImages}>
+                                  <box
+                                    width="100%"
+                                    flexShrink={0}
+                                    paddingLeft={compact() ? 2 : 1}
+                                    paddingRight={1}
+                                    paddingBottom={1}
+                                  >
+                                    <text fg={theme.text.muted} wrapMode="word">
+                                      Image preview unavailable inline · +{entry.file.additions} -{entry.file.deletions}
+                                      {entry.file.status === "deleted"
+                                        ? " · deleted image"
+                                        : mode() === "committed"
+                                          ? " · committed image"
+                                          : ""}
+                                    </text>
+                                  </box>
+                                </Match>
                                 <Match
                                   when={
-                                    mode() !== "committed" &&
+                                    !props.disableImages &&
+                                    !(image() && props.disableImages) &&
                                     entry.file.status !== "deleted" &&
                                     image() &&
+                                    mode() !== "committed" &&
                                     props.loadImage
                                   }
                                 >
                                   {(load) => <DiffViewerImage file={entry.file.file} load={load()} />}
                                 </Match>
-                                <Match when={!(mode() === "committed" && image()) && entry.file.patch}>
+                                <Match when={!(image() && props.disableImages) && !(mode() === "committed" && image()) && entry.file.patch}>
                                   {(patch) => (
                                     <PatchDiff
                                       ref={(component) => {

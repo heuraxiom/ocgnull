@@ -1,7 +1,12 @@
 import { expect, test } from "bun:test"
 import type { ProgramStatus } from "@opentui/core"
 import { createRoot, createSignal } from "solid-js"
-import { createProgramStatus, programStatusReports, type PendingSession } from "../../src/context/program-status"
+import {
+  createProgramStatus,
+  createProgramStatusController,
+  programStatusReports,
+  type PendingSession,
+} from "../../src/context/program-status"
 
 function setup(initial: PendingSession[] = []) {
   return createRoot((dispose) => {
@@ -62,6 +67,41 @@ test("keeps record IDs within the protocol's name rules", () => {
   expect([...records.keys()].slice(1).map((id) => /^[\w.+-]{1,32}$/.test(id))).toEqual([true, true, true])
   expect(records.has("ses_a")).toBe(true)
   expect(records.size).toBe(4)
+})
+
+test("imperative controller deduplicates updates and clears records", () => {
+  const reports: ProgramStatus[] = []
+  let closed = false
+  const controller = createProgramStatusController({
+    renderer: {
+      setProgramStatus(status) {
+        reports.push(status)
+        return true
+      },
+    },
+    isClosed: () => closed,
+  })
+  const working: PendingSession = { id: "ses_a", title: "Work", state: "working" }
+  controller.update([])
+  expect(reports).toEqual([{ state: "idle", app: "session" }])
+  reports.length = 0
+
+  controller.update([working])
+  expect(reports).toEqual([
+    { state: "working", app: "session", title: "Work" },
+    { state: "working", id: "ses_a", app: "session", title: "Work" },
+  ])
+  reports.length = 0
+
+  controller.update([working])
+  expect(reports).toEqual([])
+  controller.clear()
+  expect(reports).toEqual([{ state: "clear" }])
+  reports.length = 0
+
+  closed = true
+  controller.update([{ id: "ses_b", state: "working" }])
+  expect(reports).toEqual([])
 })
 
 test("clips long titles to the protocol byte limit", () => {

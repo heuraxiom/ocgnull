@@ -7,16 +7,17 @@ import { Commands } from "../../commands"
 import { Runtime } from "../../../framework/runtime"
 import { Config } from "../../../config"
 import { resolveConfigPath } from "../mcp/add"
+import { readTuiConfig } from "./inventory"
 
 export default Runtime.handler(
   Commands.commands.plugin.commands.remove,
   Effect.fn("cli.plugin.remove")(function* (input) {
     const global = yield* Global.Service
     const configPath = yield* Effect.promise(() => resolveConfigPath(global.config))
-    const server = yield* Effect.promise(() => removePluginConfig(configPath, input.package))
     const config = yield* Config.Service
-    const info = yield* config.get()
-    const tui = configured(info.plugins, input.package)
+    const info = yield* readTuiConfig()
+    const tui = configured(info?.plugins, input.package)
+    const server = yield* Effect.promise(() => removePluginConfig(configPath, input.package))
     if (tui)
       yield* config.update((draft) => {
         draft.plugins = draft.plugins?.filter((entry) => !matches(entry, input.package))

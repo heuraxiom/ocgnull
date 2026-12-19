@@ -14,6 +14,7 @@ import {
   type ToolContent,
 } from "@opencode/client/promise"
 import { createSessionTransport } from "../../src/mini/stream-v2.transport"
+import type { PendingSession } from "../../src/context/program-status"
 import { runPromptQueue } from "../../src/mini/runtime.queue"
 import { entryBody } from "../../src/mini/entry.body"
 import type { StreamCommit } from "../../src/mini/types"
@@ -548,6 +549,271 @@ describe("V2 mini transport", () => {
       { text: "", phase: "final", messageID: "msg_compaction" },
     ])
     await transport.close()
+  })
+
+  test("reports working, blocked, and idle program status", async () => {
+    const events = feed()
+    events.push(connected())
+    const client = sdk({
+      streams: [events],
+      active: () => ({ ses_1: { type: "running" } }),
+      messages: { ses_1: [] },
+    })
+    const ui = footer()
+    const updates: PendingSession[][] = []
+    let title = "Initial"
+    const transport = await createSessionTransport({
+      sdk: client,
+      sessionID: "ses_1",
+      thinking: false,
+      footer: ui.api,
+      getSessionTitle: () => title,
+      onProgramStatus: (sessions) => updates.push(sessions),
+    })
+
+    expect(updates.at(-1)).toEqual([{ id: "ses_1", title: "Initial", state: "working" }])
+
+    events.push({
+      id: "evt_permission",
+      created: 0,
+      type: "permission.asked",
+      data: { id: "per_1", sessionID: "ses_1", action: "read", resources: ["/tmp/file"] },
+    })
+    while (updates.at(-1)?.[0]?.state !== "blocked") await Bun.sleep(0)
+    expect(updates.at(-1)).toEqual([
+      {
+        id: "ses_1",
+        title: "Initial",
+        state: "blocked",
+        kind: "permission",
+        message: "Permission needs input",
+      },
+    ])
+
+    events.push({
+      id: "evt_permission_replied",
+      created: 0,
+      type: "permission.replied",
+      data: { sessionID: "ses_1", requestID: "per_1", reply: "once" },
+    })
+    while (updates.at(-1)?.[0]?.state !== "working") await Bun.sleep(0)
+
+    title = "Renamed"
+    events.push({
+      id: "evt_renamed",
+      created: 1,
+      type: "session.renamed",
+      durable: durable("ses_1", 1),
+      data: { sessionID: "ses_1", title: "Renamed" },
+    })
+    while (updates.at(-1)?.[0]?.title !== "Renamed") await Bun.sleep(0)
+    expect(updates.at(-1)).toEqual([{ id: "ses_1", title: "Renamed", state: "working" }])
+
+    events.push({
+      id: "evt_form_created",
+      created: 2,
+      type: "form.created",
+      data: { form: eventForm(form("frm_1", "ses_1")) },
+    })
+    while (updates.at(-1)?.[0]?.state !== "blocked") await Bun.sleep(0)
+    expect(updates.at(-1)).toEqual([
+      {
+        id: "ses_1",
+        title: "Renamed",
+        state: "blocked",
+        kind: "question",
+        message: "Input needs response",
+      },
+    ])
+
+    events.push({
+      id: "evt_form_replied",
+      created: 3,
+      type: "form.replied",
+      data: { sessionID: "ses_1", id: "frm_1", answer: { value: "yes" } },
+    })
+    while (updates.at(-1)?.[0]?.state !== "working") await Bun.sleep(0)
+
+    events.push({
+      id: "evt_settled",
+      created: 4,
+      type: "session.execution.succeeded",
+      durable: durable("ses_1", 2),
+      data: { sessionID: "ses_1" },
+    })
+    while ((updates.at(-1) ?? []).length > 0) await Bun.sleep(0)
+    expect(updates.at(-1)).toEqual([])
+    await transport.close()
+  })
+
+  test("reports a shell started by another client as working until it ends", async () => {
+    const events = feed()
+    events.push(connected())
+    const updates: PendingSession[][] = []
+    const transport = await createSessionTransport({
+      sdk: sdk({ streams: [events] }),
+      sessionID: "ses_1",
+      thinking: false,
+      footer: footer().api,
+      onProgramStatus: (sessions) => updates.push(sessions),
+    })
+    const shell = {
+      id: "sh_external",
+      command: "ls",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      file: "/tmp/opencode-shell",
+      metadata: {},
+    }
+    try {
+      expect(updates.at(-1)).toEqual([])
+      events.push({
+        id: "evt_shell_start",
+        created: 1,
+        type: "session.shell.started",
+        durable: durable("ses_1", 1),
+        data: { sessionID: "ses_1", shell: { ...shell, status: "running", time: { started: 1 } } },
+      })
+      await Bun.sleep(0)
+      expect(updates.at(-1)).toEqual([{ id: "ses_1", title: undefined, state: "working" }])
+
+      events.push({
+        id: "evt_shell_end",
+        created: 2,
+        type: "session.shell.ended",
+        durable: durable("ses_1", 2),
+        data: {
+          sessionID: "ses_1",
+          shell: { ...shell, status: "exited", exit: 0, time: { started: 1, completed: 2 } },
+          output: { output: "", cursor: 0, size: 0, truncated: false },
+        },
+      })
+      await Bun.sleep(0)
+      expect(updates.at(-1)).toEqual([])
+    } finally {
+      await transport.close()
+    }
+  })
+
+  test.each([true, false])(
+    "reconciles a tracked shell beyond the reconnect replay limit (completed=%s)",
+    async (completed) => {
+      const first = feed()
+      const second = feed()
+      first.push(connected("evt_connected_1"))
+      second.push(connected("evt_connected_2"))
+      const renamed = defer()
+      const client = sdk({ streams: [first, second] })
+      const olderShell = { id: "msg_older", type: "shell", shellID: "sh_older", command: "ls" } as const
+      const lookup = spyOn(client.session.message, "get").mockImplementation(
+        () =>
+          ok(
+            completed
+              ? { ...olderShell, status: "exited" as const, exit: 0, time: { created: 1, completed: 2 } }
+              : { ...olderShell, status: "running" as const, time: { created: 1 } },
+          ) as never,
+      )
+      spyOn(client.message, "list").mockImplementation(() =>
+        ok({
+          data: [
+            {
+              id: "msg_newer",
+              type: "user",
+              text: "newer message",
+              files: [],
+              agents: [],
+              time: { created: 3 },
+            },
+          ],
+          cursor: {},
+        }),
+      )
+      const updates: PendingSession[][] = []
+      const working = [{ id: "ses_1", title: undefined, state: "working" }] satisfies PendingSession[]
+      const transport = await createSessionTransport({
+        sdk: client,
+        sessionID: "ses_1",
+        thinking: false,
+        replayLimit: 1,
+        footer: footer().api,
+        onProgramStatus: (sessions) => updates.push(sessions),
+        onSessionTitle: () => renamed.resolve(),
+      })
+      try {
+        first.push({
+          id: "evt_older",
+          created: 1,
+          type: "session.shell.started",
+          durable: durable("ses_1", 1),
+          data: {
+            sessionID: "ses_1",
+            shell: {
+              id: "sh_older",
+              command: "ls",
+              cwd: "/tmp",
+              shell: "/bin/sh",
+              file: "/tmp/opencode-shell",
+              metadata: {},
+              status: "running",
+              time: { started: 1 },
+            },
+          },
+        })
+        await Bun.sleep(0)
+        expect(updates.at(-1)).toEqual(working)
+        first.close()
+        second.push({
+          id: "evt_renamed",
+          created: 4,
+          type: "session.renamed",
+          durable: durable("ses_1", 2),
+          data: { sessionID: "ses_1", title: "Reconnected" },
+        })
+        await renamed.promise
+
+        expect(updates.at(-1)).toEqual(completed ? [] : working)
+        expect(lookup).toHaveBeenCalledWith(
+          { sessionID: "ses_1", messageID: "msg_older" },
+          { signal: expect.any(AbortSignal) },
+        )
+      } finally {
+        await transport.close()
+      }
+    },
+  )
+
+  test("attaching to a running shell reports working and closing publishes a fresh reset", async () => {
+    const events = feed()
+    events.push(connected())
+    const updates: PendingSession[][] = []
+    const transport = await createSessionTransport({
+      sdk: sdk({
+        streams: [events],
+        messages: {
+          ses_1: [
+            {
+              id: "msg_shell",
+              type: "shell",
+              shellID: "sh_external",
+              status: "running",
+              command: "ls",
+              time: { created: 1 },
+            },
+          ],
+        },
+      }),
+      sessionID: "ses_1",
+      thinking: false,
+      footer: footer().api,
+      onProgramStatus: (sessions) => updates.push(sessions),
+    })
+    const beforeClose = updates.length
+    try {
+      expect(updates.at(-1)).toEqual([{ id: "ses_1", title: undefined, state: "working" }])
+    } finally {
+      await transport.close()
+    }
+    expect(updates.slice(beforeClose)).toEqual([[]])
   })
 
   test("reports session title changes", async () => {
@@ -3080,11 +3346,13 @@ describe("V2 mini transport", () => {
     events.push(connected())
     const client = sdk({ streams: [events] })
     const ui = footer()
+    const statusUpdates: PendingSession[][] = []
     const transport = await createSessionTransport({
       sdk: client,
       sessionID: "ses_1",
       thinking: false,
       footer: ui.api,
+      onProgramStatus: (sessions) => statusUpdates.push(sessions),
     })
     let request: Parameters<OpenCodeClient["session"]["shell"]>[0] | undefined
     spyOn(client.session, "shell").mockImplementation((input) => {
@@ -3155,6 +3423,8 @@ describe("V2 mini transport", () => {
       },
     ])
     expect(ui.events).toContainEqual({ type: "stream.patch", patch: { phase: "running", status: "running shell" } })
+    expect(statusUpdates).toContainEqual([{ id: "ses_1", title: undefined, state: "working" }])
+    expect(statusUpdates.at(-1)).toEqual([])
     await transport.close()
   })
 
@@ -4801,5 +5071,432 @@ describe("V2 mini transport", () => {
       { sessionID: "ses_1", limit: 1, cursor: "3" },
     ])
     await transport.close()
+  })
+
+  test("reports measured step tokens per second and clears on a new execution", async () => {
+    const events = feed()
+    events.push(connected())
+    const client = sdk({ streams: [events] })
+    const ui = footer()
+    const transport = await createSessionTransport({
+      sdk: client,
+      sessionID: "ses_1",
+      thinking: false,
+      footer: ui.api,
+    })
+    events.push({
+      id: "evt_step_started",
+      created: 1,
+      type: "session.step.started",
+      durable: durable("ses_1", 1),
+      data: {
+        started: 0,
+        sessionID: "ses_1",
+        assistantMessageID: "msg_a",
+        agent: "build",
+        model: { providerID: "test", id: "model" },
+      },
+    })
+    events.push({
+      id: "evt_step_first",
+      created: 500,
+      type: "session.step.first-token",
+      durable: durable("ses_1", 2),
+      data: { sessionID: "ses_1", assistantMessageID: "msg_a" },
+    })
+    events.push({
+      id: "evt_step_streamed",
+      created: 1500,
+      type: "session.step.streamed",
+      durable: durable("ses_1", 3),
+      data: { sessionID: "ses_1", assistantMessageID: "msg_a" },
+    })
+    events.push({
+      id: "evt_step_ended",
+      created: 1600,
+      type: "session.step.ended",
+      durable: durable("ses_1", 4),
+      data: {
+        sessionID: "ses_1",
+        assistantMessageID: "msg_a",
+        finish: "stop",
+        cost: 0,
+        tokens: { input: 10, output: 40, reasoning: 10, cache: { read: 0, write: 0 } },
+      },
+    })
+    const patches = () =>
+      ui.events.flatMap((event) => (event.type === "stream.patch" ? [event.patch] : []))
+    while (!patches().some((patch) => patch.tps !== undefined)) {
+      await Bun.sleep(0)
+    }
+    expect(patches().findLast((patch) => patch.tps !== undefined)?.tps).toBe(50)
+    events.push({
+      id: "evt_execution",
+      created: 1700,
+      type: "session.execution.started",
+      durable: durable("ses_1", 5),
+      data: { sessionID: "ses_1" },
+    })
+    while (!patches().at(-1)?.phase) await Bun.sleep(0)
+    expect(patches().at(-1)).toMatchObject({ tps: undefined })
+    await transport.close()
+  })
+
+  test("groups exploration runs into one collapsible summary", async () => {
+    const events = feed()
+    events.push(connected())
+    const read = canonicalToolPart(
+      "read",
+      {
+        status: "completed",
+        input: { path: "a.ts" },
+        content: [{ type: "text", text: "contents" }],
+        metadata: {},
+      },
+      "call_read",
+    )
+    const grep = canonicalToolPart(
+      "grep",
+      {
+        status: "completed",
+        input: { pattern: "needle" },
+        content: [{ type: "text", text: "match" }],
+        metadata: {},
+      },
+      "call_grep",
+    )
+    const client = sdk({
+      streams: [events],
+      messages: {
+        ses_1: [
+          {
+            id: "msg_tools",
+            type: "assistant",
+            agent: "build",
+            model: { providerID: "test", id: "model" },
+            content: [read, grep],
+            time: { created: 1, completed: 2 },
+          },
+        ],
+      },
+    })
+    const ui = footer()
+    const transport = await createSessionTransport({
+      sdk: client,
+      sessionID: "ses_1",
+      thinking: false,
+      tools: true,
+      grouping: "auto",
+      replay: true,
+      footer: ui.api,
+    })
+    const summary = ui.commits.find((commit) => commit.group)
+    expect(summary?.group).toMatchObject({
+      kind: "exploration",
+      label: "Explored: 1 read, 1 search",
+      expanded: false,
+    })
+    expect(ui.commits.filter((commit) => commit.kind === "tool" && !commit.group)).toEqual([])
+    await transport.close()
+  })
+
+  test("skips historical instruction rows during no-replay hydration settlement", async () => {
+    const events = feed()
+    events.push(connected())
+    const client = sdk({
+      streams: [events],
+      messages: {
+        ses_1: [
+          {
+            id: "msg_instruction",
+            type: "synthetic",
+            text: "Instructions",
+            metadata: { instruction: { paths: ["AGENTS.md"] } },
+            time: { created: 1 },
+          },
+        ],
+      },
+    })
+    const ui = footer()
+    const transport = await createSessionTransport({
+      sdk: client,
+      sessionID: "ses_1",
+      thinking: false,
+      replay: false,
+      footer: ui.api,
+    })
+    await transport.waitForIdle()
+    expect(ui.commits.some((commit) => commit.text.includes("Loaded"))).toBe(false)
+    await transport.close()
+  })
+
+  test("keeps no-replay settlement within the configured window", async () => {
+    const events = feed()
+    events.push(connected())
+    const client = sdk({
+      streams: [events],
+      messages: {
+        ses_1: [
+          { id: "msg_old", type: "user", text: "old prompt", files: [], agents: [], time: { created: 1 } },
+          { id: "msg_new", type: "user", text: "new prompt", files: [], agents: [], time: { created: 2 } },
+        ],
+      },
+    })
+    const ui = footer()
+    const transport = await createSessionTransport({
+      sdk: client,
+      sessionID: "ses_1",
+      thinking: false,
+      replay: false,
+      replayLimit: 1,
+      footer: ui.api,
+    })
+    await transport.waitForIdle()
+    expect(ui.commits).toEqual([])
+    await transport.close()
+  })
+
+  test("keeps a finished exploration group when the stream reconnects before flushing", async () => {
+    const first = feed()
+    const second = feed()
+    first.push(connected("evt_connected_1"))
+    second.push(connected("evt_connected_2"))
+    const read = canonicalToolPart(
+      "read",
+      {
+        status: "completed",
+        input: { path: "a.ts" },
+        content: [{ type: "text", text: "contents" }],
+        metadata: {},
+      },
+      "call_read",
+    )
+    const projected = {
+      id: "msg_tools",
+      type: "assistant" as const,
+      agent: "build",
+      model: { providerID: "test", id: "model" },
+      content: [read],
+      time: { created: 1, completed: 2 },
+    }
+    let hydrated = false
+    const client = sdk({ streams: [first, second] })
+    spyOn(client.message, "list").mockImplementation(() =>
+      ok({ data: hydrated ? [projected] : [], cursor: {} }),
+    )
+    const ui = footer()
+    const transport = await createSessionTransport({
+      sdk: client,
+      sessionID: "ses_1",
+      thinking: false,
+      tools: true,
+      replay: true,
+      grouping: "auto",
+      footer: ui.api,
+    })
+    const ids = { sessionID: "ses_1", assistantMessageID: "msg_tools", id: "call_read" }
+    first.push({
+      id: "evt_input",
+      created: 1,
+      type: "session.tool.input.started",
+      durable: durable("ses_1", 1),
+      data: { ...ids, name: "read" },
+    })
+    first.push({
+      id: "evt_called",
+      created: 2,
+      type: "session.tool.called",
+      durable: durable("ses_1", 2),
+      data: { ...ids, input: { path: "a.ts" }, executed: true },
+    })
+    first.push({
+      id: "evt_result",
+      created: 3,
+      type: "session.tool.success",
+      durable: durable("ses_1", 3, 2),
+      data: { ...ids, executed: true, content: [{ type: "text", text: "contents" }], metadata: {} },
+    })
+    await Bun.sleep(0)
+    hydrated = true
+    first.close()
+    while (!ui.events.some((event) => event.type === "stream.patch" && event.patch.status === "reconnecting"))
+      await Bun.sleep(0)
+    while (!ui.commits.some((commit) => commit.group?.kind === "exploration")) await Bun.sleep(0)
+    expect(ui.commits.filter((commit) => commit.group?.kind === "exploration")).toHaveLength(1)
+    await transport.close()
+  })
+
+  test("retries a failed automatic permission reply on blocker refresh", async () => {
+    const events = feed()
+    events.push(connected())
+    const client = sdk({ streams: [events], messages: { ses_1: [] } })
+    const reply = spyOn(client.permission, "reply")
+      .mockRejectedValueOnce(new Error("temporary"))
+      .mockResolvedValue(undefined as never)
+    const errors: unknown[] = []
+    const ui = footer()
+    const transport = await createSessionTransport({
+      sdk: client,
+      sessionID: "ses_1",
+      thinking: false,
+      replay: false,
+      footer: ui.api,
+      autoAccept: () => true,
+      onAutoAcceptError: (error) => errors.push(error),
+    })
+    events.push({
+      id: "evt_permission_auto",
+      created: 0,
+      type: "permission.asked",
+      data: { id: "per_auto", sessionID: "ses_1", action: "read", resources: ["/tmp/file"] },
+    })
+    await Bun.sleep(0)
+    await Bun.sleep(0)
+    expect(reply).toHaveBeenCalledTimes(1)
+    expect(errors).toHaveLength(1)
+    expect(ui.events.some((event) => event.type === "stream.view" && event.view.type === "permission")).toBe(false)
+    transport.refreshBlockers?.()
+    expect(reply).toHaveBeenCalledTimes(2)
+    expect(reply.mock.calls[1]?.[0]).toMatchObject({ requestID: "per_auto", decision: "once" })
+    await transport.close()
+  })
+
+  test("auto-approves eligible permissions after a required root blocker", async () => {
+    const events = feed()
+    events.push(connected())
+    const client = sdk({
+      streams: [events],
+      messages: { ses_1: [] },
+      permissions: {
+        ses_1: [
+          {
+            id: "per_required",
+            sessionID: "ses_1",
+            action: "read",
+            resources: ["/tmp/root"],
+            metadata: { required: true },
+          } as PermissionRequest,
+          { id: "per_eligible", sessionID: "ses_1", action: "read", resources: ["/tmp/child"] },
+        ],
+      },
+    })
+    const reply = spyOn(client.permission, "reply").mockResolvedValue(undefined as never)
+    const ui = footer()
+    const transport = await createSessionTransport({
+      sdk: client,
+      sessionID: "ses_1",
+      thinking: false,
+      replay: false,
+      footer: ui.api,
+      autoAccept: () => true,
+    })
+    expect(reply).toHaveBeenCalledTimes(1)
+    expect(reply.mock.calls[0]?.[0]).toMatchObject({ requestID: "per_eligible", decision: "once" })
+    expect(ui.events.some((event) => event.type === "stream.view" && event.view.type === "permission")).toBe(true)
+    await transport.close()
+  })
+
+  test("does not reprint visible assistant text when tools hide before the part ends", async () => {
+    const events = feed()
+    events.push(connected())
+    const ui = footer()
+    let showTools = true
+    const transport = await createSessionTransport({
+      sdk: sdk({ streams: [events], messages: { ses_1: [] } }),
+      sessionID: "ses_1",
+      thinking: false,
+      replay: false,
+      tools: () => showTools,
+      footer: ui.api,
+    })
+    events.push({
+      id: "evt_text_delta",
+      created: 1,
+      type: "session.text.delta",
+      data: { sessionID: "ses_1", assistantMessageID: "msg_hidden", ordinal: 0, delta: "A" },
+    })
+    await Bun.sleep(0)
+    showTools = false
+    events.push({
+      id: "evt_text_end",
+      created: 2,
+      type: "session.text.ended",
+      durable: durable("ses_1", 2),
+      data: { sessionID: "ses_1", assistantMessageID: "msg_hidden", ordinal: 0, text: "AB" },
+    })
+    events.push({
+      id: "evt_step_hidden",
+      created: 3,
+      type: "session.step.ended",
+      durable: durable("ses_1", 1),
+      data: {
+        sessionID: "ses_1",
+        assistantMessageID: "msg_hidden",
+        finish: "stop",
+        cost: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      },
+    })
+    await Bun.sleep(0)
+    await Bun.sleep(0)
+    expect(ui.commits.filter((commit) => commit.kind === "assistant").map((commit) => commit.text).join("")).toBe("AB")
+    await transport.close()
+  })
+
+  test("collapsed tools render one-line summaries unless individually expanded", async () => {
+    const events = feed()
+    events.push(connected())
+    const shell = canonicalToolPart(
+      "shell",
+      {
+        status: "completed",
+        input: { command: "echo hi" },
+        content: [{ type: "text", text: "first line\nsecond line" }],
+        metadata: { exit: 0 },
+      },
+      "call_shell",
+    )
+    const message = {
+      id: "msg_shell",
+      type: "assistant" as const,
+      agent: "build",
+      model: { providerID: "test", id: "model" },
+      content: [shell],
+      time: { created: 1, completed: 2 },
+    }
+    const ui = footer()
+    const transport = await createSessionTransport({
+      sdk: sdk({ streams: [events], messages: { ses_1: [message] } }),
+      sessionID: "ses_1",
+      thinking: false,
+      tools: true,
+      toolsCollapsed: true,
+      grouping: "none",
+      replay: true,
+      footer: ui.api,
+    })
+    const commit = ui.commits.find((item) => item.kind === "tool")
+    expect(commit?.collapsed).toBe(true)
+    const body = entryBody(commit!)
+    expect(body.type).toBe("text")
+    if (body.type === "text") expect(body.content).not.toContain("second line")
+    await transport.close()
+
+    const expandedEvents = feed()
+    expandedEvents.push(connected())
+    const expandedUi = footer()
+    const expanded = await createSessionTransport({
+      sdk: sdk({ streams: [expandedEvents], messages: { ses_1: [message] } }),
+      sessionID: "ses_1",
+      thinking: false,
+      tools: true,
+      toolsCollapsed: true,
+      grouping: "none",
+      replay: true,
+      isExpanded: (key) => key === "tool:msg_shell:call_shell",
+      footer: expandedUi.api,
+    })
+    expect(expandedUi.commits.some((item) => item.kind === "tool" && item.collapsed !== true && item.text.includes("second line"))).toBe(true)
+    await expanded.close()
   })
 })

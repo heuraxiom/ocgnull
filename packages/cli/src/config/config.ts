@@ -13,7 +13,7 @@ export * from "./schema"
 
 export interface Interface {
   readonly path: string
-  readonly get: () => Effect.Effect<Info>
+  readonly get: () => Effect.Effect<Info, Error>
   readonly update: (update: (draft: Draft<Info>) => void) => Effect.Effect<Info, Error>
 }
 
@@ -36,7 +36,9 @@ export const layer = Layer.effect(
     const readJson = Effect.fnUntraced(function* () {
       const text = yield* fs.readFileString(file).pipe(Effect.orElseSucceed(() => undefined))
       if (text === undefined) return undefined
-      return parseRecord(text)
+      const record = parseRecord(text)
+      if (record === undefined) return yield* Effect.fail(new Error(`Invalid CLI config: ${file}`))
+      return record
     })
 
     const write = Effect.fnUntraced(function* (text: string) {

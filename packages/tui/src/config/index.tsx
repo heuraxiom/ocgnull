@@ -3,7 +3,7 @@ export * as Config from "."
 import { createBindingLookup } from "@opentui/keymap/extras"
 import { Vcs } from "@opencode/schema/vcs"
 import { Schema } from "effect"
-import { createContext, createMemo, onCleanup, type JSX, useContext } from "solid-js"
+import { createContext, createMemo, createSignal, onCleanup, type Accessor, type JSX, useContext } from "solid-js"
 import { createStore, reconcile } from "solid-js/store"
 import { safeWatch } from "../util/watch"
 import { existsSync, lstatSync, realpathSync } from "node:fs"
@@ -213,8 +213,8 @@ export const Info = Schema.Struct({
       thinking: Schema.optional(Schema.Literals(["show", "hide"])).annotate({
         description: "Show or hide model reasoning",
       }),
-      tools: Schema.optional(Schema.Literals(["show", "hide"])).annotate({
-        description: "Show or hide tool calls and the assistant text that precedes them",
+      tools: Schema.optional(Schema.Literals(["show", "collapsed", "hide"])).annotate({
+        description: "Show, collapse, or hide tool calls and the assistant text that precedes them",
       }),
       shell_output: Schema.optional(Schema.Literals(["show", "hide"])).annotate({
         description: "Show or hide raw shell tool output",
@@ -239,6 +239,18 @@ export const Info = Schema.Struct({
       }),
       replay_limit: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))).annotate({
         description: "Maximum number of newest messages restored during replay",
+      }),
+      scrollback: Schema.optional(Schema.Literals(["windowed", "full"])).annotate({
+        description: "Replay window: windowed loads newest messages; full loads entire session history",
+      }),
+      grouping: Schema.optional(Schema.Literals(["auto", "none"])).annotate({
+        description: "Group related exploration and instruction runs in inline history",
+      }),
+      markdown: Schema.optional(Schema.Literals(["rendered", "source"])).annotate({
+        description: "Inline Markdown rendering; falls back to session.markdown when absent",
+      }),
+      tps: Schema.optional(Schema.Boolean).annotate({
+        description: "Show output tokens per second; falls back to session.tps when absent",
       }),
     }),
   ).annotate({ description: "Mini transcript presentation settings" }),
@@ -350,7 +362,11 @@ export function resolve(
 const ConfigContext = createContext<{
   data: Resolved
   path?: string
+  canUpdate: boolean
+  revision: Accessor<number>
+  error: Accessor<string | undefined>
   update: Interface["update"]
+  reload: () => Promise<void>
 }>()
 
 export function ConfigProvider(props: {
@@ -360,30 +376,66 @@ export function ConfigProvider(props: {
   children: JSX.Element
 }) {
   const [config, setConfig] = createStore(props.config)
+  const [revision, setRevision] = createSignal(0)
+  const [error, setError] = createSignal<string>()
   const host = props.service
-  const apply = (info: Info) => setConfig(reconcile(resolve(info, props.options ?? { terminalSuspend: true })))
+  const message = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause))
+  const apply = (info: Info) => {
+    setConfig(reconcile(resolve(info, props.options ?? { terminalSuspend: true })))
+    setError(undefined)
+    setRevision((value) => value + 1)
+  }
   let pending: Promise<unknown> = Promise.resolve()
   const update: Interface["update"] = async (update) => {
     if (!host) throw new Error("Config updates are not available")
     const save = pending.then(async () => {
-      const info = await host.update(update)
-      apply(info)
-      return info
+      try {
+        const info = await host.update(update)
+        apply(info)
+        return info
+      } catch (cause) {
+        setError(message(cause))
+        throw cause
+      }
     })
     pending = save.catch(() => {})
     return save
   }
+  const reload = () => {
+    if (!host) return Promise.resolve()
+    const task = pending.then(async () => {
+      try {
+        const info = await host.get()
+        if (info === undefined) throw new Error("Invalid configuration file")
+        apply(info)
+      } catch (cause) {
+        setError(message(cause))
+        throw cause
+      }
+    })
+    pending = task.catch(() => {})
+    return task
+  }
   const watchers = host?.path
     ? watchFile(host.path, () => {
-        pending = pending
-          .then(() => host.get())
-          .then(apply)
-          .catch(() => {})
+        pending = pending.then(async () => {
+          try {
+            const info = await host.get()
+            if (info === undefined) throw new Error("Invalid configuration file")
+            apply(info)
+          } catch (cause) {
+            setError(message(cause))
+          }
+        })
       })
     : []
   onCleanup(() => watchers.forEach((watcher) => watcher?.close()))
   return (
-    <ConfigContext.Provider value={{ data: config, path: host?.path, update }}>{props.children}</ConfigContext.Provider>
+    <ConfigContext.Provider
+      value={{ data: config, path: host?.path, canUpdate: Boolean(host), revision, error, update, reload }}
+    >
+      {props.children}
+    </ConfigContext.Provider>
   )
 }
 
