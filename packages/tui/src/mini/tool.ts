@@ -1193,7 +1193,7 @@ export function toolStructuredFinal(commit: StreamCommit): boolean {
 
 /** Compact one-line summary for a collapsed tool entry. */
 export function toolCollapsedText(commit: StreamCommit): string {
-  const oneLine = (value: string) => value.replace(/\r\n?|\n/g, " ").replace(/\s+/g, " ").trim()
+  const oneLine = (value: string) => value.replace(/\r\n?|\n/g, " ").trim()
   const state = commit.toolState ?? commit.part?.state.status
   const marker = state === "error" ? "✖" : state === "running" || state === "streaming" ? "…" : "✓"
   if (commit.part) {

@@ -1054,10 +1054,16 @@ export function Prompt(props: PromptProps) {
         enabled: !!store.prompt.text,
         run: () => {
           if (!store.prompt.text) return
-          stash.push({ prompt: { ...store.prompt, mode: store.mode } })
-          resetComposer()
-          setStore("mode", "normal")
-          dialog.clear()
+          void stash
+            .push({ prompt: { ...store.prompt, mode: store.mode } })
+            .then(() => {
+              resetComposer()
+              setStore("mode", "normal")
+              dialog.clear()
+            })
+            .catch((error: unknown) => {
+              toast.show({ title: "Failed to stash prompt", message: errorMessage(error), variant: "error" })
+            })
         },
       },
       {

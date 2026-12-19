@@ -437,6 +437,12 @@ function useCommands(): Accessor<readonly KeymapCommand[]> {
   )
 }
 
+function useCommandsOptional(): Accessor<readonly KeymapCommand[]> {
+  const value = useContext(Context)
+  if (!value) return () => []
+  return useCommands()
+}
+
 function usePendingSequence() {
   useValue()
   return useKeymapSelector((keymap) => keymap.getPendingSequence())
@@ -497,6 +503,7 @@ export const Keymap = {
   useShortcut,
   useLeaderActive,
   useCommands,
+  useCommandsOptional,
   usePendingSequence,
   useActiveKeys,
   useState,

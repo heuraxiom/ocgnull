@@ -81,6 +81,14 @@ def strip_ansi(data):
 # Markers rendered by the split-footer composer: the normal/mono placeholder and the
 # statusline command hint shown once the placeholder is suppressed on resumed sessions.
 COMPOSER_MARKERS = (b"Ask anything, / for commands", b"ctrl+p menu")
+ALTERNATE_SCREEN_DECSET = re.compile(rb"\x1b\[\?([0-9;:]*)h")
+
+
+def enters_alternate_screen(data):
+    for match in ALTERNATE_SCREEN_DECSET.finditer(data):
+        if any(part in (b"47", b"1047", b"1049") for part in re.split(rb"[;:]", match.group(1))):
+            return True
+    return False
 
 
 def check_terminal(command, startup=10, hold=5, readiness="canvas"):
@@ -114,9 +122,9 @@ def check_terminal(command, startup=10, hold=5, readiness="canvas"):
                 raise RuntimeError("TUI closed its terminal prematurely")
             if readiness == "inline":
                 detect = tail + data
-                if b"\x1b[?1049h" in detect or b"\x1b[?47h" in detect:
+                if enters_alternate_screen(detect):
                     raise RuntimeError("Inline TUI entered the alternate screen")
-                tail = detect[-16:]
+                tail = detect[-64:]
             if not ready:
                 buf += data
                 if readiness == "inline":

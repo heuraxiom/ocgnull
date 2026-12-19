@@ -321,10 +321,24 @@ function historyMessages(data: ReturnType<typeof useData>, sessionID: string) {
   return index < 0 ? all : all.slice(0, index)
 }
 
+const FIND_EXCERPT_LIMIT = 300
+
+function findExcerpt(text: string, offset: number) {
+  if (text.length <= FIND_EXCERPT_LIMIT) return text
+  const inner = FIND_EXCERPT_LIMIT - 2
+  let start = Math.max(0, offset - Math.floor(inner / 2))
+  let end = Math.min(text.length, start + inner)
+  if (end === text.length) start = Math.max(0, end - inner)
+  end = Math.min(text.length, start + inner)
+  return `${start > 0 ? "…" : ""}${text.slice(start, end)}${end < text.length ? "…" : ""}`
+}
+
 export function InlineHistorySurface(props: {
   sessionID: string
   nav: { open(name: string, props?: Record<string, unknown>): boolean }
   initialTarget?: string
+  initialQuery?: string
+  initialOccurrence?: number
   onReplay?: () => void
   onClose: () => void
 }) {
@@ -398,6 +412,25 @@ export function InlineHistorySurface(props: {
   }
   const renderedMarkdown = (entry: HistoryRow) =>
     entry.kind === "entry" && entry.message.type === "assistant" && settings().markdown !== "source"
+  const matchRange = (entry: HistoryRow) => {
+    if (entry.kind !== "entry" || entry.message.id !== props.initialTarget) return
+    const needle = props.initialQuery?.trim().toLowerCase()
+    if (!needle) return
+    const lower = entry.text.toLowerCase()
+    let from = 0
+    let index = -1
+    const occurrence = props.initialOccurrence ?? 0
+    for (let count = 0; count <= occurrence; count++) {
+      index = lower.indexOf(needle, from)
+      if (index === -1) return
+      from = index + needle.length
+    }
+    return {
+      before: entry.text.slice(0, index),
+      match: entry.text.slice(index, index + needle.length),
+      after: entry.text.slice(index + needle.length),
+    }
+  }
   const copySelected = () => {
     const entry = selectedEntry()
     if (!entry) return
@@ -580,11 +613,26 @@ export function InlineHistorySurface(props: {
                     </Show>
                   </box>
                   <Show
-                    when={renderedMarkdown(entry)}
+                    when={renderedMarkdown(entry) && !matchRange(entry)}
                     fallback={
-                      <text fg={theme.text.base} wrapMode="word">
-                        {entry.text}
-                      </text>
+                      <Show
+                        when={matchRange(entry)}
+                        fallback={
+                          <text fg={theme.text.base} wrapMode="word">
+                            {entry.text}
+                          </text>
+                        }
+                      >
+                        {(range) => (
+                          <text fg={theme.text.base} wrapMode="word">
+                            {range().before}
+                            <span style={{ bg: theme.find.background.current, fg: theme.find.text.current }}>
+                              {range().match}
+                            </span>
+                            {range().after}
+                          </text>
+                        )}
+                      </Show>
                     }
                   >
                     <markdown
@@ -627,7 +675,7 @@ export function InlineFindSurface(props: {
     const needle = query().trim().toLowerCase()
     if (!needle) return []
     return historyMessages(data, props.sessionID).flatMap((message) => {
-      const text = messageHistoryText(message, settings()).trim()
+      const text = messageHistoryText(message, settings()).trim().replace(/\s+/g, " ")
       if (!text) return []
       const lower = text.toLowerCase()
       const offsets: number[] = []
@@ -644,6 +692,7 @@ export function InlineFindSurface(props: {
         text,
         occurrence,
         offset,
+        excerpt: findExcerpt(text, offset),
       }))
     })
   })
@@ -675,7 +724,15 @@ export function InlineFindSurface(props: {
   const open = (index = selected()) => {
     const entry = entries()[index]
     if (!entry) return
-    if (props.nav.open("history", { target: entry.message.id })) return
+    if (
+      props.nav.open("history", {
+        target: entry.message.id,
+        query: query().trim(),
+        occurrence: entry.occurrence,
+        offset: entry.offset,
+      })
+    )
+      return
     props.onClose()
   }
 
@@ -771,7 +828,7 @@ export function InlineFindSurface(props: {
                     <text fg={theme.text.muted}>{messageTime(entry.message)}</text>
                   </box>
                   <text fg={theme.text.base} wrapMode="word">
-                    {entry.text.replace(/\s+/g, " ").slice(0, 300)}
+                    {entry.excerpt}
                   </text>
                 </box>
               )

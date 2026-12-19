@@ -123,12 +123,35 @@ export async function createSessionTarget(input: {
     .catch((error) => {
       throw new SessionTargetMutationError(error)
     })
-  const target: SessionTarget = {
-    session,
-    location,
-    model: prepared.model,
-    agent: prepared.agent ?? session.agent,
-    resume: false,
+  const collision = input.session !== undefined && session.location.directory !== location.directory
+  let target: SessionTarget
+  if (collision) {
+    const actualLocation = await resolveLocation(input.client, session.location, input.signal).catch((error) => {
+      throw new SessionTargetMutationError(error)
+    })
+    const existing = await input.prepare({
+      client: input.client,
+      location: actualLocation,
+      session,
+      model: input.model ?? session.model,
+      agent: input.agent ?? session.agent,
+      signal: input.signal,
+    })
+    target = {
+      session,
+      location: actualLocation,
+      model: existing.model,
+      agent: existing.agent ?? session.agent,
+      resume: true,
+    }
+  } else {
+    target = {
+      session,
+      location,
+      model: prepared.model,
+      agent: prepared.agent ?? session.agent,
+      resume: false,
+    }
   }
   input.onCreated?.(target)
   if (input.environment !== undefined)

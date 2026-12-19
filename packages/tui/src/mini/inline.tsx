@@ -469,7 +469,7 @@ export function RunInlineRoot(props: InlineProviderProps) {
                                   setup.server.service
                                     ? {
                                         reconnect: setup.server.service.reconnect,
-                                        restart: setup.server.service.restart,
+                                        restart: setup.server.service.restart!,
                                       }
                                     : undefined
                                 }
@@ -759,7 +759,12 @@ function InlineBridge(props: {
   const initialRoute = routeFromContext(route.data) ?? { type: "home" as const, location: undefined }
   let reportedRouteKey = routeKey(initialRoute)
   let committedRoute: InlineRoute = initialRoute
+  const [committedVersion, setCommittedVersion] = createSignal(0)
   let navigationToken = 0
+  const commitRoute = (next: InlineRoute) => {
+    committedRoute = next
+    setCommittedVersion((value) => value + 1)
+  }
   const committedSessionID = () => (committedRoute.type === "session" ? committedRoute.sessionID : undefined)
 
   createEffect(
@@ -786,7 +791,7 @@ function InlineBridge(props: {
     const target = untrack(() => props.targetRoute?.())
     if (target && key === routeKey(target)) {
       reportedRouteKey = key
-      committedRoute = next
+      commitRoute(next)
       return
     }
     if (key === reportedRouteKey) return
@@ -808,7 +813,7 @@ function InlineBridge(props: {
         return
       }
       reportedRouteKey = key
-      committedRoute = next
+      commitRoute(next)
     }, restore)
   })
 
@@ -885,14 +890,8 @@ function InlineBridge(props: {
     void (async () => {
       await Promise.allSettled([data.project.sync(), data.location.sync()])
       if (cancelled || !id || id === "dummy") return
-      const info = await data.session
-        .sync(id, { children: true })
-        .then(
-          () => data.session.get(id),
-          () => undefined,
-        )
+      await data.session.sync(id, { children: true }).catch(() => undefined)
       if (cancelled) return
-      if (info) location.set(info.location)
       const family = data.session.family(id)
       await Promise.allSettled([
         data.session.message.sync(id),
@@ -908,10 +907,11 @@ function InlineBridge(props: {
     })()
   })
 
-  // Follow the session's location and title as session info arrives or updates.
+  // Follow the committed session's location and title as info arrives or updates.
   let lastTitle: string | undefined
   createEffect(() => {
-    const id = route.data.type === "session" ? route.data.sessionID : undefined
+    committedVersion()
+    const id = committedSessionID()
     if (!id || id === "dummy") return
     const info = data.session.get(id)
     if (!info) return
@@ -1020,6 +1020,10 @@ function InlineBridge(props: {
   let nav: InlineNavigation
   let activeSurface: string | undefined
   let directoryRequest = 0
+  const canExit = () => {
+    const prompt = props.getPrompt?.()
+    return !prompt || (prompt.text.length === 0 && prompt.parts.length === 0)
+  }
   const openSurface = (name: string, surfaceProps?: Record<string, unknown>): boolean => {
     const targetSession = committedSessionID()
     switch (name) {
@@ -1266,6 +1270,10 @@ function InlineBridge(props: {
               sessionID={targetSession}
               nav={nav}
               initialTarget={typeof surfaceProps?.target === "string" ? surfaceProps.target : undefined}
+              initialQuery={typeof surfaceProps?.query === "string" ? surfaceProps.query : undefined}
+              initialOccurrence={
+                typeof surfaceProps?.occurrence === "number" ? surfaceProps.occurrence : undefined
+              }
               onReplay={setup.onReplay}
               onClose={() => dialog.clear()}
             />
@@ -1457,6 +1465,7 @@ function InlineBridge(props: {
       case "quit":
       case "q":
       case "app.exit":
+        if (!canExit()) return true
         setup.onExitRequest?.()
         return true
       case "prompt.submit":
@@ -2129,10 +2138,7 @@ function InlineBridge(props: {
         ...(item.palette === false ? {} : { palette: true as const }),
         enabled: () => item.id !== "session.find" || configState.data.experimental?.["session-find"] === true,
         run: () => {
-          if (item.id === "app.exit") {
-            const prompt = props.getPrompt?.()
-            if (prompt && (prompt.text.length > 0 || prompt.parts.length > 0)) return
-          }
+          if (item.id === "app.exit" && !canExit()) return
           if (item.promptAction === "editor") {
             keymap.dispatch("prompt.editor")
             return
@@ -2198,8 +2204,6 @@ function InlineBridge(props: {
       }
     },
     openSession(sessionID: string) {
-      const session = data.session.get(sessionID)
-      if (session?.location) location.set(session.location)
       route.navigate({ type: "session", sessionID })
     },
     close() {

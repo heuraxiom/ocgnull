@@ -194,6 +194,19 @@ test("tps tracker includes zero-token measured durations in weighted totals", ()
   expect(tracker.ended({ output: 100, reasoning: 0 })).toBe(50)
 })
 
+test("collapsed shell summaries preserve horizontal spacing inside quoted arguments", () => {
+  const text = toolCollapsedText({
+    kind: "tool",
+    source: "tool",
+    phase: "final",
+    text: "",
+    tool: "shell",
+    toolState: "completed",
+    shell: { command: "printf '%s' 'a  b'" },
+  } as any)
+  expect(text).toBe("✓ $ printf '%s' 'a  b'")
+})
+
 test("collapsed tool summaries normalize multiline commands and errors", () => {
   const text = toolCollapsedText({
     kind: "tool",

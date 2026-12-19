@@ -459,6 +459,31 @@ test("dialog prompt mask undo and redo keep raw and masked values together", asy
   }
 })
 
+test("dialog prompt mask preserves replacement edits with unchanged display", async () => {
+  await using tmp = await tmpdir()
+  const confirmed: string[] = []
+  const prompt = await mountPrompt({
+    root: tmp.path,
+    keybinds: {},
+    value: "abcd",
+    mask: true,
+    onConfirm: (value) => confirmed.push(value),
+  })
+  try {
+    await wait(() => prompt.app.renderer.currentFocusedEditor instanceof TextareaRenderable)
+    const textarea = prompt.app.renderer.currentFocusedEditor
+    if (!(textarea instanceof TextareaRenderable)) throw new Error("expected focused dialog textarea")
+    textarea.setSelection(1, 2)
+    await prompt.app.renderOnce()
+    await prompt.app.mockInput.typeText("•")
+    await prompt.app.renderOnce()
+    prompt.app.mockInput.pressEnter()
+    expect(confirmed).toEqual(["a•cd"])
+  } finally {
+    await prompt.cleanup()
+  }
+})
+
 test("worktree name falls back to a random slug for empty or non-slugifiable names", async () => {
   expect(slugify("Hello, World!")).toBe("hello-world")
   expect(slugify("!!!")).toBe("")

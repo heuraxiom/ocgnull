@@ -64,6 +64,8 @@ export const { use: usePromptStash, provider: PromptStashProvider } = createSimp
           prompt: persistablePrompt(unwrap(entry.prompt), paths.state, promptServer(client?.url)),
           timestamp: Date.now(),
         })
+        const dropped =
+          store.entries.length >= MAX_STASH_ENTRIES ? structuredClone(unwrap(store.entries[0])) : undefined
         let trimmed = false
         setStore(
           produce((draft) => {
@@ -75,11 +77,23 @@ export const { use: usePromptStash, provider: PromptStashProvider } = createSimp
           }),
         )
 
-        if (trimmed)
-          return writeText(stashPath, store.entries.map((line) => JSON.stringify(line)).join("\n") + "\n")
-            .then(() => prunePromptMedia(paths.state))
-            .catch(() => {})
-        return appendText(stashPath, JSON.stringify(stash) + "\n").catch(() => {})
+        const persisted = trimmed
+          ? writeText(stashPath, store.entries.map((line) => JSON.stringify(line)).join("\n") + "\n").then(() =>
+              prunePromptMedia(paths.state).catch(() => {}),
+            )
+          : appendText(stashPath, JSON.stringify(stash) + "\n")
+        return persisted.catch((error) => {
+          setStore(
+            produce((draft) => {
+              const index = draft.entries.findIndex((item) => item.timestamp === stash.timestamp)
+              if (index !== -1) draft.entries.splice(index, 1)
+              if (dropped && !draft.entries.some((item) => item.timestamp === dropped.timestamp)) {
+                draft.entries.unshift(dropped)
+              }
+            }),
+          )
+          throw error
+        })
       },
       pop() {
         if (store.entries.length === 0) return undefined

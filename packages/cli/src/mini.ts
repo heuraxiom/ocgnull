@@ -199,7 +199,7 @@ export function createReservedSessionTarget(input: {
     model: target.model ? { providerID: target.model.providerID, modelID: target.model.id } : undefined,
     variant: target.model?.variant,
     agent: target.agent,
-    resume: false,
+    resume: target.resume,
   })
   return async (client: OpenCodeClient, next: CreateSessionInput, signal?: AbortSignal) => {
     const context = contextKey(next)

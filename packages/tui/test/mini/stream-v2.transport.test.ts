@@ -5200,6 +5200,62 @@ describe("V2 mini transport", () => {
     await transport.close()
   })
 
+  test("skips historical instruction rows during no-replay hydration settlement", async () => {
+    const events = feed()
+    events.push(connected())
+    const client = sdk({
+      streams: [events],
+      messages: {
+        ses_1: [
+          {
+            id: "msg_instruction",
+            type: "synthetic",
+            text: "Instructions",
+            metadata: { instruction: { paths: ["AGENTS.md"] } },
+            time: { created: 1 },
+          },
+        ],
+      },
+    })
+    const ui = footer()
+    const transport = await createSessionTransport({
+      sdk: client,
+      sessionID: "ses_1",
+      thinking: false,
+      replay: false,
+      footer: ui.api,
+    })
+    await transport.waitForIdle()
+    expect(ui.commits.some((commit) => commit.text.includes("Loaded"))).toBe(false)
+    await transport.close()
+  })
+
+  test("keeps no-replay settlement within the configured window", async () => {
+    const events = feed()
+    events.push(connected())
+    const client = sdk({
+      streams: [events],
+      messages: {
+        ses_1: [
+          { id: "msg_old", type: "user", text: "old prompt", files: [], agents: [], time: { created: 1 } },
+          { id: "msg_new", type: "user", text: "new prompt", files: [], agents: [], time: { created: 2 } },
+        ],
+      },
+    })
+    const ui = footer()
+    const transport = await createSessionTransport({
+      sdk: client,
+      sessionID: "ses_1",
+      thinking: false,
+      replay: false,
+      replayLimit: 1,
+      footer: ui.api,
+    })
+    await transport.waitForIdle()
+    expect(ui.commits).toEqual([])
+    await transport.close()
+  })
+
   test("keeps a finished exploration group when the stream reconnects before flushing", async () => {
     const first = feed()
     const second = feed()

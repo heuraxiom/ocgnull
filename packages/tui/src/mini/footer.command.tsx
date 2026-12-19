@@ -53,6 +53,7 @@ type CommandEntry =
   | (PanelEntry & { action: "session"; session: InlineSessionMatch })
   | (PanelEntry & { action: "session-loading" })
   | (PanelEntry & { action: "slash"; name: string })
+  | (PanelEntry & { action: "registered"; run: () => void })
   | (PanelEntry & { action: "clear" })
   | (PanelEntry & { action: "exit" })
 
@@ -438,6 +439,29 @@ export function RunCommandMenuBody(props: {
     const value = props.shortcutFor?.(id)?.trim()
     return value || undefined
   }
+  const registered = Keymap.useCommandsOptional()
+  const registeredEntries = createMemo<CommandEntry[]>(() => {
+    const known = new Set(INLINE_COMMANDS.map((item) => item.id))
+    return registered()
+      .filter((command) => command.palette === true && command.id !== undefined && !known.has(command.id))
+      .filter((command) => {
+        const enabled = command.enabled
+        return typeof enabled === "function" ? enabled() !== false : enabled !== false
+      })
+      .map((command) => {
+        const id = command.id!
+        return {
+          action: "registered" as const,
+          category: command.group ?? "System",
+          display: command.title ?? command.description ?? id,
+          footer: id,
+          keywords: [id, command.title ?? "", command.description ?? "", command.group ?? "", "command palette"].join(" "),
+          run: () => {
+            void command.run()
+          },
+        }
+      })
+  })
   const [query, setQuery] = createSignal("")
   const sessionQueryID = createMemo(() => {
     const raw = query().trim()
@@ -678,8 +702,13 @@ export function RunCommandMenuBody(props: {
       },
     ]
   })
-  const entries = createMemo<CommandEntry[]>(() => [...sessionEntries(), ...baseEntries()])
+  const entries = createMemo<CommandEntry[]>(() => [...sessionEntries(), ...baseEntries(), ...registeredEntries()])
   const pick = (item: CommandEntry) => {
+    if (item.action === "registered") {
+      item.run()
+      return
+    }
+
     if (item.action === "agent") {
       props.onAgent()
       return

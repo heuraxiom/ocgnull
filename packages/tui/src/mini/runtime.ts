@@ -233,6 +233,11 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     sessionDraft?: (sessionID: string, prompt: RunPrompt) => void
   } = {}
   const sessionDrafts = new Map<string, { prompt: RunPrompt; cursor?: number }>()
+  const keepSessionDraft = (sessionID: string, prompt: RunPrompt) => {
+    if (sessionDrafts.has(sessionID)) return true
+    sessionDrafts.set(sessionID, { prompt: promptCopy(prompt), cursor: Infinity })
+    return false
+  }
   const admissionOrigins = new Map<string, { sessionID: string; freshContext: number; fresh: boolean }>()
   const ctx = await input.boot()
   const runtimeController = new AbortController()
@@ -1141,6 +1146,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
   let replayQueuedForce = false
   let activeTurn: Promise<void> | undefined
   let activeSettle: Promise<void> | undefined
+  let admittedStream: Awaited<ReturnType<typeof ensureStream>> | undefined
 
   async function waitForActiveWork() {
     while (activeTurn || activeSettle) {
@@ -1373,7 +1379,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       footer.event({ type: "stream.view", view: { type: "prompt" } })
       footer.event({
         type: "stream.patch",
-        patch: { phase: "idle", usage: undefined, first: resumed.first, status: "", notice: "" },
+        patch: { phase: "idle", usage: undefined, tps: undefined, first: resumed.first, status: "", notice: "" },
       })
       if (state.model)
         footer.event({
@@ -1417,6 +1423,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         session.variant = previous.sessionVariant
         state.stream = undefined
         shell.setTitle(state.sessionTitle)
+        footer.event({ type: "stream.view", view: { type: "prompt" } })
         footer.event({ type: "agent", agent: state.agent })
         footer.event({ type: "history", history: state.history })
         footer.event({ type: "first", first: previous.first })
@@ -1511,11 +1518,13 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         const expected = origin ?? { sessionID: state.sessionID, freshContext: state.freshContext, fresh: false }
         const preserve = () => {
           const source = expected.sessionID
-          if (source) sessionDrafts.set(source, { prompt: promptCopy(prompt), cursor: Infinity })
+          const keptExisting = source ? keepSessionDraft(source, prompt) : false
           if (footer.inline)
             footer.inline.notify({
               title: "Queued prompt not sent",
-              message: "The session changed before the prompt was admitted; it was kept as a draft.",
+              message: keptExisting
+                ? "The session changed before the prompt was admitted; your current draft was preserved."
+                : "The session changed before the prompt was admitted; it was kept as a draft.",
               variant: "warning",
             })
           else footer.event({ type: "stream.patch", patch: { status: "queued prompt not sent: session changed" } })
@@ -1546,6 +1555,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
             },
             delivery,
           )
+          admittedStream = next
         } catch (error) {
           if (!stillOrigin()) return preserve()
           throw error
@@ -1561,11 +1571,13 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         await state.sdk.session.compact({ sessionID: state.sessionID }, formRequestOptions(state.location))
       },
       settle: async () => {
+        const target = admittedStream
+        admittedStream = undefined
+        if (!target) return
         const settled = Promise.withResolvers<void>()
         activeSettle = settled.promise
         try {
-          const next = await ensureStream()
-          await next.handle.waitForIdle()
+          await target.handle.waitForIdle()
         } finally {
           settled.resolve()
           if (activeSettle === settled.promise) activeSettle = undefined
@@ -1583,11 +1595,13 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         if (prompt.messageID) admissionOrigins.delete(prompt.messageID)
         const expected = origin ?? { sessionID: state.sessionID, freshContext: state.freshContext, fresh: !state.sessionID }
         const preserve = () => {
-          if (expected.sessionID) sessionDrafts.set(expected.sessionID, { prompt: promptCopy(prompt), cursor: Infinity })
+          const keptExisting = expected.sessionID ? keepSessionDraft(expected.sessionID, prompt) : false
           if (footer.inline)
             footer.inline.notify({
               title: "Prompt not sent",
-              message: "The session changed before the prompt was submitted; it was kept as a draft.",
+              message: keptExisting
+                ? "The session changed before the prompt was submitted; your current draft was preserved."
+                : "The session changed before the prompt was submitted; it was kept as a draft.",
               variant: "warning",
             })
           else footer.event({ type: "stream.patch", patch: { status: "prompt not sent: session changed" } })

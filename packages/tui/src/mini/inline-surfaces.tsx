@@ -429,22 +429,25 @@ export function InlineTerminalListSurface(props: {
     props.nav.open("terminal", { ptyID })
   }
   const create = async () => {
-    if (disposed) return
+    if (!activeSession()) return
     try {
       const terminal = await terminals.newTerminal(props.sessionID)
-      if (disposed) return
+      if (!activeSession()) return
       await open(terminal.id)
     } catch (cause) {
-      if (!disposed) toast.show({ variant: "error", message: errorMessage(cause) })
+      if (activeSession()) toast.show({ variant: "error", message: errorMessage(cause) })
     }
   }
   const remove = async (ptyID: string) => {
+    if (!activeSession()) return
     try {
       await client.api.experimental.persistentPty.remove({ ptyID })
+      if (!activeSession()) return
       await terminals.refresh(props.sessionID)
+      if (!activeSession()) return
       void refetch()
     } catch (cause) {
-      toast.show({ variant: "error", message: errorMessage(cause) })
+      if (activeSession()) toast.show({ variant: "error", message: errorMessage(cause) })
     }
   }
 
@@ -611,23 +614,17 @@ export function InlinePluginsSurface(props: { location?: LocationRef; onClose: (
   const location = () => props.location ?? data.location.default()
   const locationScope = createMemo(() => locationKey(location()))
 
-  const [loadError, setLoadError] = createSignal("")
   const [server, { refetch, mutate }] = createResource(
     () => locationScope(),
     () => {
       const target = location()
       return client.api.plugin
         .list({ location: target })
-        .then((result) => {
-          setLoadError("")
-          return result.data
-        })
-        .catch((cause: unknown) => {
-          setLoadError(errorMessage(cause))
-          return [] as PluginInfo[]
-        })
+        .then((result) => ({ data: result.data, error: "" }))
+        .catch((cause: unknown) => ({ data: [] as PluginInfo[], error: errorMessage(cause) }))
     },
   )
+  const loadError = () => server()?.error ?? ""
 
   const externalPlugins = createMemo(() => config.data.plugins ?? [])
 
@@ -649,7 +646,7 @@ export function InlinePluginsSurface(props: { location?: LocationRef; onClose: (
           disabled: false,
         }
       }),
-      ...(server() ?? []).map((plugin) => {
+      ...(server()?.data ?? []).map((plugin) => {
         const target = plugin.source.type === "package" ? plugin.source.target : plugin.source.type === "local" ? plugin.source.path : plugin.source.type
         const failed = plugin.state.status === "failed"
         return {
@@ -671,7 +668,7 @@ export function InlinePluginsSurface(props: { location?: LocationRef; onClose: (
 
   const findServer = (value: string) => {
     const id = value.slice("server:".length)
-    return (server() ?? []).find((plugin) => {
+    return (server()?.data ?? []).find((plugin) => {
       const target = plugin.source.type === "package" ? plugin.source.target : plugin.source.type === "local" ? plugin.source.path : plugin.source.type
       return (plugin.id ?? target) === id
     })
@@ -685,7 +682,7 @@ export function InlinePluginsSurface(props: { location?: LocationRef; onClose: (
     client.api.plugin
       .check({ location: target })
       .then((result) => {
-        if (locationKey(location()) === scope) mutate(result.data)
+        if (locationKey(location()) === scope) mutate({ data: result.data, error: "" })
       })
       .catch((cause: unknown) => toast.show({ variant: "error", message: errorMessage(cause) }))
       .finally(() => setChecking(false))
@@ -770,7 +767,7 @@ export function InlinePluginsSurface(props: { location?: LocationRef; onClose: (
             title: "update",
             command: "dialog.plugins.update",
             bind: "ctrl+u",
-            hidden: !(server() ?? []).some((plugin) => plugin.source.type === "package" && plugin.source.outdated),
+            hidden: !(server()?.data ?? []).some((plugin) => plugin.source.type === "package" && plugin.source.outdated),
             onTrigger: (option) => {
               if (option.value.startsWith("server:")) update(findServer(option.value))
             },

@@ -1695,7 +1695,30 @@ export function createPromptState(input: PromptInput): PromptState {
         }
         const name = head!.name
         const args = head?.arguments ?? ""
-        resetDraft()
+        const consumesDraft = inline
+          ? ["session.new", "session.clear", "session.compact", "app.exit", "prompt.submit"].includes(inline.id)
+          : localName === undefined
+        if (consumesDraft) {
+          resetDraft()
+        } else if (area && !area.isDestroyed) {
+          const currentText = area.plainText
+          const currentHead = parseSlashHead(currentText)
+          if (currentHead) {
+            const separator = /\s/.test(currentText[currentHead.end] ?? "") ? 1 : 0
+            const removeEnd = Math.min(currentText.length, currentHead.end + separator)
+            const removeCells = measure(currentText.slice(0, removeEnd))
+            const cursor = area.cursorOffset
+            deleteCells(area, 0, removeCells)
+            area.cursorOffset = Math.max(0, Math.min(cursor - removeCells, measure(area.plainText)))
+            syncDraft()
+            refresh()
+            scheduleRows()
+          } else {
+            resetDraft()
+          }
+        } else {
+          resetDraft()
+        }
         void Promise.resolve(input.onInlineCommand(name, args)).then((handled) => {
           if (!handled) input.onStatus(`command unavailable: /${name}`)
         })
@@ -1881,7 +1904,8 @@ export function createPromptState(input: PromptInput): PromptState {
         const prefix = current.text.slice(0, start)
         const suffix = current.text.slice(start)
         const needsSpace = prefix.length > 0 && !/\s$/.test(prefix)
-        const insertion = `${needsSpace ? " " : ""}${text}${suffix.startsWith(" ") || suffix.length === 0 ? " " : ""}`
+        const separateSuffix = suffix.length === 0 || !/\s/.test(suffix[0] ?? "")
+        const insertion = `${needsSpace ? " " : ""}${text}${separateSuffix ? " " : ""}`
         const insertionWidth = measure(insertion)
         const shift = needsSpace ? 1 : 0
         const nextText = prefix + insertion + suffix
@@ -1937,7 +1961,7 @@ export function createPromptState(input: PromptInput): PromptState {
         )
         restore({ ...current, text: nextText, parts, ...(pasted?.length ? { pasted } : {}) })
         if (area && !area.isDestroyed) {
-          area.cursorOffset = partEnd + (suffix.startsWith(" ") || suffix.length === 0 ? 1 : 0)
+          area.cursorOffset = partEnd + (separateSuffix ? 1 : 0)
         }
         return
       }

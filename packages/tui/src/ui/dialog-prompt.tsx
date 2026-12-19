@@ -5,6 +5,7 @@ import { DialogButtons, DialogFooter, DialogHeader, DialogLayout, useDialog, typ
 import { Show, createEffect, createSignal, onCleanup, onMount, type JSX } from "solid-js"
 import { Spinner } from "../component/spinner"
 import { useCursorStyle, useNewDesigns } from "../config"
+import { useInteractivity } from "../context/interactivity"
 import { useRenderer } from "@opentui/solid"
 
 export type DialogPromptAction = {
@@ -40,6 +41,7 @@ export function DialogPrompt(props: DialogPromptProps) {
   const textCursor = useTextCursor(theme)
   const cursorStyle = useCursorStyle()
   const newDesigns = useNewDesigns()
+  const interactive = useInteractivity()
   const [textareaTarget, setTextareaTarget] = createSignal<TextareaRenderable>()
   const keymap = Keymap.use()
   let textarea: TextareaRenderable
@@ -50,6 +52,7 @@ export function DialogPrompt(props: DialogPromptProps) {
   type MaskSnapshot = { raw: string; cursor: number }
   let undoStack: MaskSnapshot[] = []
   let redoStack: MaskSnapshot[] = []
+  let pendingMaskSelection: { start: number; end: number } | undefined
 
   function confirm() {
     if (props.busy) return
@@ -72,11 +75,47 @@ export function DialogPrompt(props: DialogPromptProps) {
     masking = false
   }
 
+  function rememberMaskSelection() {
+    if (!props.mask || !textarea || textarea.isDestroyed) return
+    const selection = textarea.getSelection()
+    if (!selection || selection.end <= selection.start) return
+    pendingMaskSelection = {
+      start: textarea.editBuffer.cellOffsetToStringIndex(selection.start),
+      end: textarea.editBuffer.cellOffsetToStringIndex(selection.end),
+    }
+  }
+
+  function captureMaskSelection() {
+    if (!props.mask || !textarea || textarea.isDestroyed) return
+    const selection = textarea.getSelection()
+    if (!selection || selection.end <= selection.start) {
+      pendingMaskSelection = undefined
+      return
+    }
+    pendingMaskSelection = {
+      start: textarea.editBuffer.cellOffsetToStringIndex(selection.start),
+      end: textarea.editBuffer.cellOffsetToStringIndex(selection.end),
+    }
+  }
+
   function maskChange(next: string) {
     if (!props.mask || !textarea || textarea.isDestroyed || masking) return
-    if (next === display) return
     const previous = display
     const previousRaw = raw
+    const selection = pendingMaskSelection
+    pendingMaskSelection = undefined
+    if (next === previous) {
+      if (!selection) return
+      const start = Math.max(0, Math.min(selection.start, previousRaw.length))
+      const end = Math.max(start, Math.min(selection.end, previousRaw.length))
+      if (end <= start) return
+      const inserted = next.slice(start, end)
+      if (inserted.length !== end - start) return
+      undoStack.push({ raw: previousRaw, cursor: end })
+      redoStack = []
+      applyMask(previousRaw.slice(0, start) + inserted + previousRaw.slice(end), start + inserted.length)
+      return
+    }
     const cell = Math.max(0, textarea.cursorOffset)
     const converted = textarea.editBuffer?.cellOffsetToStringIndex?.(cell) ?? cell
     const cursor = Math.max(0, Math.min(converted, next.length))
@@ -150,7 +189,9 @@ export function DialogPrompt(props: DialogPromptProps) {
     keymap.intercept(
       "key",
       ({ event, consume }) => {
-        if (!props.mask || props.busy || !textarea || textarea.isDestroyed) return
+        if (!props.mask || props.busy || !interactive() || !textarea || textarea.isDestroyed) return
+        if (renderer.currentFocusedEditor !== textarea) return
+        captureMaskSelection()
         if (keymap.matches(event, "input.undo")) {
           consume()
           undoMasked()
@@ -278,6 +319,7 @@ export function DialogPrompt(props: DialogPromptProps) {
           }}
           initialValue={display}
           placeholder={props.placeholder ?? "Enter text"}
+          onCursorChange={rememberMaskSelection}
           onContentChange={(value) => maskChange(typeof value === "string" ? value : (textarea?.plainText ?? ""))}
           placeholderColor={theme.text.muted}
           textColor={props.busy ? theme.text.formfield.disabled : theme.text.formfield.base}

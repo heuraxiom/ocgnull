@@ -226,7 +226,12 @@ export function createSessionQueue(input: {
     if (operation.type === "remove")
       return server.api.session.inbox.cancel({ sessionID: input.sessionID, inboxID: operation.id }).then(
         () => dispatch({ type: "mutation.succeeded", attempt }),
-        () => dispatch({ type: "mutation.failed", attempt, hidden: [] }),
+        (error) =>
+          dispatch(
+            isConflictError(error)
+              ? { type: "mutation.succeeded", attempt }
+              : { type: "mutation.failed", attempt, hidden: [] },
+          ),
       )
 
     if (operation.type === "undo") {
@@ -308,8 +313,11 @@ export function createSessionQueue(input: {
     await data.session.prompt(admission)
     void background?.move()
     dispatch({ type: "mutation.admitted", attempt: operation.attempt })
-    // Cancelling is a no-op once the original is gone, so one retry is safe.
-    const cancel = () => server.api.session.inbox.cancel({ sessionID: input.sessionID, inboxID: operation.original })
+    // Cancelling a gone original is already complete: conflicts mean another client removed it.
+    const cancel = () =>
+      server.api.session.inbox.cancel({ sessionID: input.sessionID, inboxID: operation.original }).catch((error) => {
+        if (!isConflictError(error)) throw error
+      })
     await cancel().catch(cancel)
   }
 

@@ -343,6 +343,36 @@ describe("session target resolver", () => {
     expect(target.sessionID).toBe("ses_generated")
   })
 
+  test("reconciles a reserved ID that already exists at another location", async () => {
+    const client = OpenCode.make({ baseUrl: "https://opencode.test" })
+    const existing = session("ses_chosen", "/project-a")
+    spyOn(client.location, "get").mockImplementation((request: any) =>
+      Promise.resolve(location(request?.location?.directory ?? "/project")),
+    )
+    spyOn(client.session, "create").mockResolvedValue(existing)
+    let reservedID: string | undefined = "ses_chosen"
+    const creator = createReservedSessionTarget({
+      getReservedID: () => reservedID,
+      clearReservedID: () => {
+        reservedID = undefined
+      },
+      prepare,
+    })
+    const target = await creator(client, {
+      location: { directory: "/project-b" },
+      freshContext: 1,
+      agent: undefined,
+      model: { providerID: "openai", modelID: "gpt-5" },
+      variant: undefined,
+    })
+    expect(target).toMatchObject({
+      sessionID: "ses_chosen",
+      location: { directory: "/project-a" },
+      resume: true,
+    })
+    expect(reservedID).toBeUndefined()
+  })
+
   test("resumes an existing Mini target and attaches its environment", async () => {
     const client = OpenCode.make({ baseUrl: "https://opencode.test" })
     const selected = session("ses_resume", "/project")

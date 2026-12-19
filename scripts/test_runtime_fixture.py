@@ -61,6 +61,16 @@ class FixtureTests(unittest.TestCase):
                 python + [r'import time; print("Ask anything, / for commands", end="", flush=True); time.sleep(.05); print("\x1b[?10", end="", flush=True); time.sleep(.05); print("49h", flush=True); time.sleep(10)'],
                 startup=1, hold=.8, readiness="inline")
 
+    def test_inline_alternate_screen_variants_fail(self):
+        for modes in ["47", "1047", "1;1047;1049"]:
+            script = (
+                r'import time; print("Ask anything, / for commands\x1b[?'
+                + modes
+                + r'h x", end="", flush=True); time.sleep(10)'
+            )
+            with self.assertRaisesRegex(RuntimeError, "alternate screen"):
+                check_terminal(python + [script], startup=1, hold=.1, readiness="inline")
+
     def test_inline_menu_diagnostic_is_not_prompt_readiness(self):
         with self.assertRaisesRegex(RuntimeError, "Inline TUI did not render its prompt"):
             check_terminal(python + [r'import time; print("menu unavailable", flush=True); time.sleep(10)'],

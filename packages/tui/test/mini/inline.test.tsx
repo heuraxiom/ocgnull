@@ -403,6 +403,24 @@ test("diff surface renders a full-height inline overlay with text metadata", asy
 })
 
 
+test("stash keeps the composer draft when the stash file cannot be written", async () => {
+  const fixture = await setup()
+  const { app, footer } = fixture
+  try {
+    await app.renderOnce()
+    const state = path.join(fixture.dir.path, "state")
+    await import("node:fs/promises").then(({ rm }) => rm(state, { recursive: true, force: true }).catch(() => undefined))
+    await Bun.write(state, "not a directory")
+    footer.replacePrompt({ text: "keep this draft", parts: [] })
+    await footer.inline!.command("prompt.stash", "")
+    expect(footer.getPrompt()?.text).toBe("keep this draft")
+  } finally {
+    await fixture.dir[Symbol.asyncDispose]?.()
+    footer.destroy()
+    app.renderer.destroy()
+  }
+})
+
 test("inline diff marks image previews unavailable with counts and status labels", async () => {
   const fixture = await setup({
     prepare: (sdk) => {

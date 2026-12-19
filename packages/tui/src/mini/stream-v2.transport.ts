@@ -143,6 +143,7 @@ type ReplayBuffer = {
 type ToolState = {
   part: SessionMessageAssistantTool
   output: string
+  rendered: string
   version: number
   started: boolean
 }
@@ -981,7 +982,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     }
     state.toolSources.set(key, part)
     if (part.state.status === "streaming") {
-      state.tools.set(key, { part, output: "", version: 0, started: false })
+      state.tools.set(key, { part, output: "", rendered: "", version: 0, started: false })
       return
     }
     const expansion = toolExpansionOverride(messageID, part.id)
@@ -990,18 +991,26 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     const output = toolOutputText(part.name, toolDisplayContent(part.state))
     const prefix = current ? output.startsWith(current.output) : false
     const version = current && !prefix ? current.version + 1 : (current?.version ?? 0)
-    const delta = current && prefix ? output.slice(current.output.length) : output
+    const renderedPrefix = current && prefix ? current.rendered : ""
+    const unseen = output.startsWith(renderedPrefix) ? output.slice(renderedPrefix.length) : output
     if (part.state.status === "running") {
       const started = current?.started === true
       const ready = part.name !== "websearch" || typeof part.state.metadata.provider === "string"
-      if (render && !collapsed && !started && ready)
+      const visible = render && !collapsed
+      if (visible && !started && ready)
         write([toolCommit(part, messageID, "start", undefined, input.location?.directory, version)], {
           phase: "running",
           status: `running ${part.name}`,
         })
-      if (render && delta && !collapsed)
-        write([toolCommit(part, messageID, "progress", delta, input.location?.directory, version)])
-      state.tools.set(key, { part, output, version, started: started || (render && ready) })
+      if (visible && unseen)
+        write([toolCommit(part, messageID, "progress", unseen, input.location?.directory, version)])
+      state.tools.set(key, {
+        part,
+        output,
+        rendered: visible ? output : renderedPrefix,
+        version,
+        started: started || (visible && ready),
+      })
       return
     }
     if (!collapsed && render && !current?.started)
@@ -1027,14 +1036,14 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       return
     }
     const phase = toolFinalPhase(part)
-    if (part.state.status === "error" && delta)
-      write([toolCommit(part, messageID, "progress", delta, input.location?.directory, version)])
+    if (part.state.status === "error" && unseen)
+      write([toolCommit(part, messageID, "progress", unseen, input.location?.directory, version)])
     write([
       toolCommit(
         part,
         messageID,
         phase,
-        phase === "progress" ? delta : undefined,
+        phase === "progress" ? unseen : undefined,
         input.location?.directory,
         version,
       ),
@@ -1121,7 +1130,12 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     }
     if (message.type === "synthetic") {
       const paths = instructionPaths(message)
-      if (paths.length === 0 || !render || state.instructionMessages.has(message.id)) return
+      if (paths.length === 0) return
+      if (!render) {
+        state.instructionMessages.add(message.id)
+        return
+      }
+      if (state.instructionMessages.has(message.id)) return
       state.instructionMessages.add(message.id)
       write(
         paths.map((path) => ({
@@ -1240,9 +1254,14 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     }
   }
 
+  const settlementLimit = () => {
+    const configured = input.replayLimit
+    return configured !== undefined && Number.isFinite(configured) ? configured : SETTLEMENT_MESSAGE_LIMIT
+  }
+
   const settleSession = async (initial: OpenCodeClient) => {
     const client = await waitForSession(initial)
-    for (const message of await projectedMessages(client, controller.signal, SETTLEMENT_MESSAGE_LIMIT))
+    for (const message of await projectedMessages(client, controller.signal, settlementLimit()))
       renderMessage(message, true)
     paintIdle(blockerStatus(state.view))
     await input.footer.idle()
